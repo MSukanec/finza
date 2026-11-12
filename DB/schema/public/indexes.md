@@ -1,9 +1,9 @@
 # Database Schema (Auto-generated)
-> Generated: 2026-10-06T19:29:03.615Z
+> Generated: 2026-11-12T17:52:18.578Z
 > Source: Supabase PostgreSQL (read-only introspection)
 > ⚠️ This file is auto-generated. Do NOT edit manually.
 
-## [PUBLIC] Indexes (38, excluding PKs)
+## [PUBLIC] Indexes (39, excluding PKs)
 
 | Table | Index | Definition |
 |-------|-------|------------|
@@ -27,6 +27,7 @@
 | transaction_attachments | transaction_attachments_tx_idx | `CREATE INDEX transaction_attachments_tx_idx ON public.transaction_attachments...` |
 | transaction_attachments | transaction_attachments_ws_idx | `CREATE INDEX transaction_attachments_ws_idx ON public.transaction_attachments...` |
 | transactions | idx_transactions_workspace | `CREATE INDEX idx_transactions_workspace ON public.transactions USING btree (w...` |
+| transactions | transactions_destination_wallet_idx | `CREATE INDEX transactions_destination_wallet_idx ON public.transactions USING...` |
 | transactions | transactions_huella_idx | `CREATE INDEX transactions_huella_idx ON public.transactions USING btree (work...` |
 | transactions | transactions_lote_idx | `CREATE INDEX transactions_lote_idx ON public.transactions USING btree (import...` |
 | transactions | transactions_partner_idx | `CREATE INDEX transactions_partner_idx ON public.transactions USING btree (par...` |

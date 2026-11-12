@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { BarChart3, Scale, TrendingDown, TrendingUp, PiggyBank, Tags, Layers, Wallet } from 'lucide-react';
 import { PageLayout } from '@/components/layout/page-layout';
 import { formatMoney } from '@/lib/money';
@@ -11,24 +11,39 @@ import {
   CompositionChart,
   CumulativeChart,
   EvolutionChart,
-  IncomeVsExpenseChart,
   NetChart,
   ResultVsCashChart,
   RankingChart,
 } from '../components/report-charts';
 
+/**
+ * Una sola hoja, un solo recorte.
+ *
+ * Arriba se elige el rango, cómo se agrupa (día, semana, mes…) y los filtros;
+ * en Evolución, con la barra de abajo, el lapso. Todo eso llega a TODOS los
+ * indicadores y gráficos de la página por el mismo `useReportData`. La única
+ * excepción a propósito: los rankings son totales del lapso, así que agrupar
+ * por día o por mes no los cambia (la suma es la misma).
+ */
 export function ReportsView() {
   const [preset, setPreset] = useState<Preset>('12m');
   const [filters, setFilters] = useState<Filters>(() => ({
     grain: 'month',
-    metric: 'net',
+    metric: 'both',
     ...presetRange('12m'),
     walletId: 'all',
     groupId: 'all',
   }));
-  const [window, setWindow] = useState<[number, number] | null>(null);
+  // Los índices del scrubber dejan de significar lo mismo si cambia el recorte:
+  // la ventana recuerda en qué recorte se eligió y, si ya no es el mismo, no
+  // vale. Derivado en el render, sin un efecto que la borre un render tarde.
+  const signature = `${filters.grain}|${filters.from?.getTime()}|${filters.to?.getTime()}|${filters.walletId}|${filters.groupId}`;
+  const [ventana, setVentana] = useState<{ firma: string; rango: [number, number] } | null>(null);
+  const window = ventana && ventana.firma === signature ? ventana.rango : null;
+  const setWindow = (w: [number, number] | null) =>
+    setVentana(w ? { firma: signature, rango: w } : null);
 
-  const data = useReportData(filters);
+  const data = useReportData(filters, window);
 
   const patch = (p: Partial<Filters>) => setFilters((prev) => ({ ...prev, ...p }));
 
@@ -37,17 +52,11 @@ export function ReportsView() {
     if (p !== 'custom') patch(presetRange(p));
   };
 
-  // Los índices del scrubber dejan de significar lo mismo si cambia el recorte.
-  const signature = `${filters.grain}|${filters.from?.getTime()}|${filters.to?.getTime()}|${filters.walletId}|${filters.groupId}`;
-  const sigRef = useRef(signature);
-  useEffect(() => {
-    if (sigRef.current !== signature) {
-      sigRef.current = signature;
-      setWindow(null);
-    }
-  }, [signature]);
-
-  const showAvg = GRAINS.find((g) => g.id === filters.grain)!.avgWindow > 1;
+  const grain = GRAINS.find((g) => g.id === filters.grain)!;
+  const showAvg = grain.avgWindow > 1;
+  // El promedio por período es lo que cambia arriba al agrupar distinto.
+  const promedio = (v: number) =>
+    data.visible.length > 1 ? `${formatMoney(v, data.currency)} ${grain.per}` : undefined;
 
   return (
     <PageLayout
@@ -63,24 +72,27 @@ export function ReportsView() {
         />
       }
     >
-      {/* KPIs del recorte */}
+      {/* KPIs del lapso */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Kpi
           icon={TrendingUp}
           label="Ingresos"
           value={formatMoney(data.totalIncome, data.currency)}
+          hint={promedio(data.avgIncome)}
           tone="income"
         />
         <Kpi
           icon={TrendingDown}
           label="Egresos"
           value={formatMoney(data.totalExpense, data.currency)}
+          hint={promedio(data.avgExpense)}
           tone="expense"
         />
         <Kpi
           icon={Scale}
           label="Resultado"
           value={formatMoney(data.net, data.currency)}
+          hint={promedio(data.net / (data.visible.length || 1))}
           tone={data.net >= 0 ? 'income' : 'expense'}
         />
         <Kpi
@@ -94,27 +106,28 @@ export function ReportsView() {
 
       <EvolutionChart
         buckets={data.buckets}
+        start={data.start}
+        end={data.end}
         metric={filters.metric}
         onMetricChange={(m) => patch({ metric: m })}
         currency={data.currency}
         showAvg={showAvg}
-        window={window}
+        windowed={window !== null}
         onWindowChange={setWindow}
       />
 
+      {/* "Ingresos vs egresos" ya no va aparte: es lo que muestra Evolución
+          por defecto. Primero cuánto ganó el negocio, después cuándo se
+          sintió esa plata en el banco. */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-        <IncomeVsExpenseChart buckets={data.buckets} currency={data.currency} />
-        <NetChart buckets={data.buckets} currency={data.currency} />
+        <NetChart buckets={data.visible} currency={data.currency} />
+        <ResultVsCashChart buckets={data.visible} currency={data.currency} />
       </div>
 
-      {/* Va después del resultado y antes del acumulado: primero cuánto ganó
-          el negocio, después cuándo se sintió esa plata en el banco. */}
-      <ResultVsCashChart buckets={data.buckets} currency={data.currency} />
-
-      <CumulativeChart buckets={data.buckets} currency={data.currency} />
+      <CumulativeChart buckets={data.visible} currency={data.currency} />
 
       <CompositionChart
-        buckets={data.buckets}
+        buckets={data.visible}
         slices={data.byGroup}
         breakdown={data.groupBreakdown}
         currency={data.currency}

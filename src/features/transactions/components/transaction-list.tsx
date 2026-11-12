@@ -3,7 +3,7 @@
 import type { Transaction } from '@/lib/types';
 import { useFinanceStore } from '@/stores/finance-store';
 import { esMovimientoDeSocio } from '@/lib/money';
-import { formatMoney } from '@/lib/money';
+import { formatMoney, montoParaMostrar } from '@/lib/money';
 import { cn, parseLocalDate } from '@/lib/utils';
 import {
   ArrowDownLeft,
@@ -111,19 +111,18 @@ export function TransactionList({ transactions, onEdit }: TransactionListProps) 
               const category = categories.find((c) => c.id === tx.category_id);
               const currency = currencies.find((c) => c.id === tx.currency_id) || currencies[0];
               const account = accounts.find((a) => a.id === tx.account_id);
+              // Una transferencia es una fila con origen y destino (DB/051).
+              const destination = tx.destination_account_id
+                ? accounts.find((a) => a.id === tx.destination_account_id)
+                : undefined;
               const author = tx.user_id ? people[tx.user_id] : undefined;
               const isReviewed = tx.status === 'reviewed';
               const isWarning = tx.status === 'warning';
 
               // Arriba el "qué": la descripción si existe, si no la categoría.
               const title = tx.description?.trim() || category?.name || 'Transferencia';
-              // El signo sigue a la caja: un aporte entra, un retiro sale.
-              const sign =
-                type === 'income' || type === 'contribution'
-                  ? '+'
-                  : type === 'expense' || type === 'withdrawal'
-                    ? '−'
-                    : '';
+              // El signo sigue a la caja; las transferencias, sin signo.
+              const { signo, monto } = montoParaMostrar(tx);
 
               const nextStatus =
                 tx.status === 'draft' ? 'reviewed' : tx.status === 'reviewed' ? 'warning' : 'draft';
@@ -180,7 +179,10 @@ export function TransactionList({ transactions, onEdit }: TransactionListProps) 
                       <p className="truncate text-[15px] font-medium leading-tight">{title}</p>
                       <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
                         {isReviewed && <CheckCircle2 className="size-3 shrink-0 text-income" />}
-                        <span className="truncate">{account?.name || 'Sin billetera'}</span>
+                        <span className="truncate">
+                          {account?.name || 'Sin billetera'}
+                          {destination && ` → ${destination.name}`}
+                        </span>
                         {(adjuntosPorMovimiento.get(tx.id) ?? 0) > 0 && (
                           <span
                             className="inline-flex shrink-0 items-center gap-0.5"
@@ -212,7 +214,7 @@ export function TransactionList({ transactions, onEdit }: TransactionListProps) 
                           AMOUNT_TONE[type]
                         )}
                       >
-                        {sign} {formatMoney(tx.amount, currency)}
+                        {signo} {formatMoney(monto, currency)}
                       </p>
                       <p className="mt-1 text-xs text-muted-foreground tabular-nums">
                         {formatShortDate(tx.date)}

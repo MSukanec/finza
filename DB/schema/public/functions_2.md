@@ -1,9 +1,33 @@
 # Database Schema (Auto-generated)
-> Generated: 2026-10-06T19:29:03.615Z
+> Generated: 2026-11-12T17:52:18.578Z
 > Source: Supabase PostgreSQL (read-only introspection)
 > ⚠️ This file is auto-generated. Do NOT edit manually.
 
-## [PUBLIC] Functions (chunk 2: handle_updated_at — transaction_fingerprint)
+## [PUBLIC] Functions (chunk 2: handle_new_workspace — sync_user_profile)
+
+### `handle_new_workspace()` 🔐
+
+- **Returns**: trigger
+- **Kind**: function | VOLATILE | SECURITY DEFINER
+
+<details><summary>Source</summary>
+
+```sql
+CREATE OR REPLACE FUNCTION public.handle_new_workspace()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+BEGIN
+    INSERT INTO public.workspace_members (workspace_id, user_id, role)
+    VALUES (NEW.id, NEW.user_id, 'owner')
+    ON CONFLICT (workspace_id, user_id) DO NOTHING;
+    RETURN NEW;
+END;
+$function$
+```
+</details>
 
 ### `handle_updated_at()` 🔐
 
@@ -713,30 +737,6 @@ BEGIN
      WHERE u.auth_id = NEW.id;
     RETURN NEW;
 END;
-$function$
-```
-</details>
-
-### `transaction_fingerprint(p_wallet uuid, p_date timestamp with time zone, p_amount numeric, p_type text, p_description text)`
-
-- **Returns**: text
-- **Kind**: function | IMMUTABLE | SECURITY INVOKER
-
-<details><summary>Source</summary>
-
-```sql
-CREATE OR REPLACE FUNCTION public.transaction_fingerprint(p_wallet uuid, p_date timestamp with time zone, p_amount numeric, p_type text, p_description text)
- RETURNS text
- LANGUAGE sql
- IMMUTABLE PARALLEL SAFE
-AS $function$
-    SELECT concat_ws('|',
-        to_char(p_date AT TIME ZONE 'UTC', 'YYYY-MM-DD'),
-        to_char(abs(p_amount), 'FM9999999999990.00'),
-        coalesce(p_wallet::text, ''),
-        p_type,
-        public.normalizar_texto(p_description)
-    )
 $function$
 ```
 </details>

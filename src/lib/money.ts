@@ -130,6 +130,32 @@ export function signoEnCaja(type: TransactionType): 1 | -1 {
 }
 
 /**
+ * Cómo se MUESTRA un movimiento en una lista: el signo y el monto a formatear.
+ *
+ * El signo sigue a la caja: un ingreso o un aporte entra (+), un gasto o un
+ * retiro sale (−). Una transferencia no lleva signo: sale de una billetera y
+ * entra en otra, y eso se lee en "Origen → Destino" (DB/051).
+ *
+ * Las de antes de DB/051 son dos filas, y la pata entrante tiene el monto en
+ * NEGATIVO (así sube el saldo del destino). Mostradas tal cual, el origen se
+ * veía en positivo y el destino en negativo: exactamente al revés de lo que
+ * pasó. Se muestran por lo que hicieron: + la que recibió, − la que pagó.
+ */
+export function montoParaMostrar(t: {
+  type: TransactionType;
+  amount: number;
+  destination_account_id?: string | null;
+}): { signo: '+' | '−' | ''; monto: number } {
+  if (t.type === 'income' || t.type === 'contribution') return { signo: '+', monto: t.amount };
+  if (t.type === 'transfer') {
+    if (t.destination_account_id) return { signo: '', monto: Math.abs(t.amount) };
+    return { signo: t.amount < 0 ? '+' : '−', monto: Math.abs(t.amount) };
+  }
+  if (t.type === 'expense' || t.type === 'withdrawal') return { signo: '−', monto: t.amount };
+  return { signo: '', monto: t.amount };
+}
+
+/**
  * Si un movimiento ofrece "Se paga", la fecha en que la plata sale de verdad.
  *
  * Sólo en un EGRESO y sólo desde una billetera que acepta pagos a fecha

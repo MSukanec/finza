@@ -199,8 +199,8 @@ function resolver() {
   const restantes = new Map(huellasCargadas);
   let repetidas = 0;
 
-  // Transferencias emparejadas: dos filas ligadas entre sí. La pata entrante va
-  // con monto negativo, que es como la app hace subir el saldo del destino.
+  // Transferencias emparejadas: UNA fila por par (DB/051), igual que la app.
+  // Vive en la billetera de origen, que resta, y dice a cuál fue, que suma.
   for (const par of pares) {
     const salida = resolverBilletera(par.salida);
     const entrada = resolverBilletera(par.entrada);
@@ -209,22 +209,21 @@ function resolver() {
       continue;
     }
     const moneda = monedaDe(par.salida, salida.id);
-    const detalle = par.salida.detalle || 'Transferencia';
-    const idSalida = crypto.randomUUID();
+    // Entre monedas distintas no hay un solo monto y la base lo rechaza: las
+    // dos filas siguen como pases sueltos, marcados para revisar.
+    if (moneda !== monedaDe(par.entrada, entrada.id)) {
+      enPar.delete(par.salida);
+      enPar.delete(par.entrada);
+      esHuerfano.add(par.salida);
+      esHuerfano.add(par.entrada);
+      continue;
+    }
 
-    // El enlace va en un solo sentido, igual que en `addTransaction` de la app:
-    // la FK no es diferible, así que la pata entrante apunta a la saliente y se
-    // inserta después.
     listas.push({
-      id: idSalida, wallet_id: salida.id, category_id: null, type: 'transfer',
-      amount: par.salida.monto, currency_code: moneda, description: detalle,
+      id: crypto.randomUUID(), wallet_id: salida.id, destination_wallet_id: entrada.id,
+      category_id: null, type: 'transfer',
+      amount: par.salida.monto, currency_code: moneda, description: par.salida.detalle || 'Transferencia',
       date: par.salida.fecha, invoiced_at: null, status: 'draft', related_transaction_id: null,
-    });
-    listas.push({
-      id: crypto.randomUUID(), wallet_id: entrada.id, category_id: null, type: 'transfer',
-      amount: -par.entrada.monto, currency_code: moneda,
-      description: `Transferencia entrante: ${detalle}`,
-      date: par.entrada.fecha, invoiced_at: null, status: 'draft', related_transaction_id: idSalida,
     });
   }
 
@@ -386,10 +385,11 @@ try {
       `insert into public.transactions
          (id, user_id, wallet_id, category_id, type, amount, currency_code, description,
           date, invoiced_at, import_batch, import_batch_id, is_checkpoint, status,
-          workspace_id, related_transaction_id)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11,false,$12,$13,$14)`,
+          workspace_id, related_transaction_id, destination_wallet_id)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11,false,$12,$13,$14,$15)`,
       [t.id, userId, t.wallet_id, t.category_id, t.type, t.amount, t.currency_code,
-       t.description, t.date, t.invoiced_at, batch, t.status, wsId, t.related_transaction_id]
+       t.description, t.date, t.invoiced_at, batch, t.status, wsId, t.related_transaction_id,
+       t.destination_wallet_id ?? null]
     );
   }
   await client.query('commit');

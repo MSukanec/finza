@@ -7,7 +7,8 @@ import { parseLocalDate } from '@/lib/utils';
 import type { Transaction } from '@/lib/types';
 
 export type Grain = 'day' | 'week' | 'month' | 'quarter' | 'year';
-export type Metric = 'income' | 'expense' | 'net';
+/** `both`: ingresos y egresos lado a lado, que es lo primero que se quiere ver. */
+export type Metric = 'both' | 'income' | 'expense' | 'net';
 
 export interface ReportFilters {
   grain: Grain;
@@ -19,15 +20,16 @@ export interface ReportFilters {
   groupId: string | 'all';
 }
 
-export const GRAINS: { id: Grain; label: string; avgWindow: number }[] = [
-  { id: 'day', label: 'Día', avgWindow: 7 },
-  { id: 'week', label: 'Semana', avgWindow: 4 },
-  { id: 'month', label: 'Mes', avgWindow: 3 },
-  { id: 'quarter', label: 'Trimestre', avgWindow: 2 },
-  { id: 'year', label: 'Año', avgWindow: 1 },
+export const GRAINS: { id: Grain; label: string; per: string; avgWindow: number }[] = [
+  { id: 'day', label: 'Día', per: 'por día', avgWindow: 7 },
+  { id: 'week', label: 'Semana', per: 'por semana', avgWindow: 4 },
+  { id: 'month', label: 'Mes', per: 'por mes', avgWindow: 3 },
+  { id: 'quarter', label: 'Trimestre', per: 'por trimestre', avgWindow: 2 },
+  { id: 'year', label: 'Año', per: 'por año', avgWindow: 1 },
 ];
 
 export const METRICS: { id: Metric; label: string }[] = [
+  { id: 'both', label: 'Ingresos y egresos' },
   { id: 'income', label: 'Ingresos' },
   { id: 'expense', label: 'Egresos' },
   { id: 'net', label: 'Neto' },
@@ -108,8 +110,13 @@ export interface Slice {
  * Todo lo que la página de Reportes necesita, derivado de un único juego de
  * filtros. Cada gráfico consume una parte de esto, así que todos muestran
  * siempre el mismo recorte.
+ *
+ * `window` es el lapso elegido con la barra de abajo de Evolución, en índices
+ * de período. Manda en TODA la hoja: los indicadores, cada gráfico y los
+ * rankings. Antes sólo cambiaba Evolución y el resto seguía mostrando el rango
+ * entero, así que la página decía dos cosas distintas a la vez.
  */
-export function useReportData(filters: ReportFilters) {
+export function useReportData(filters: ReportFilters, window: [number, number] | null = null) {
   const transactions = useFinanceStore((s) => s.transactions);
   const categories = useFinanceStore((s) => s.categories);
   const accounts = useFinanceStore((s) => s.accounts);
@@ -184,6 +191,8 @@ export function useReportData(filters: ReportFilters) {
           expense: b.expense,
           net,
           cash: caja.get(cursor.getTime()) ?? 0,
+          // Con "ingresos y egresos" no hay una sola serie: el promedio, si se
+          // pidiera, sería el del resultado.
           value: filters.metric === 'income' ? b.income : filters.metric === 'expense' ? b.expense : net,
           avg: null,
           cumulative: running,
@@ -206,9 +215,33 @@ export function useReportData(filters: ReportFilters) {
       }
     }
 
+    // ---- el lapso elegido ----
+    // Se acota acá y no en el gráfico: al cambiar un filtro el array nuevo
+    // puede ser más corto que la ventana guardada.
+    const maxIndex = Math.max(0, buckets.length - 1);
+    const start = Math.min(Math.max(0, window?.[0] ?? 0), maxIndex);
+    const end = Math.min(Math.max(start, window?.[1] ?? maxIndex), maxIndex);
+    const desde = buckets[start]?.date ?? null;
+    const hasta = buckets[end] ? nextBucket(buckets[end].date, filters.grain) : null;
+    const enLapso = (t: Transaction) => {
+      if (!desde || !hasta) return true;
+      const k = bucketStart(parseLocalDate(t.date), filters.grain);
+      return k >= desde && k < hasta;
+    };
+
+    // El acumulado arranca en cero en el primer período del lapso: es "cuánto
+    // se juntó en este lapso", no arrastra lo de antes.
+    let acumulado = 0;
+    const visible: Bucket[] = buckets.slice(start, end + 1).map((b) => {
+      acumulado += b.net;
+      return { ...b, cumulative: acumulado };
+    });
+
+    const enVentana = filtered.filter(enLapso);
+
     // ---- cortes por dimensión (siempre sobre egresos: presupuestar ingresos
     //      por categoría no dice nada) ----
-    const expenses = filtered.filter((t) => t.type === 'expense');
+    const expenses = enVentana.filter((t) => t.type === 'expense');
 
     const sumBy = (getKey: (t: Transaction) => { key: string; name: string } | null): Slice[] => {
       const acc = new Map<string, Slice>();
@@ -238,11 +271,11 @@ export function useReportData(filters: ReportFilters) {
     });
 
     // ---- composición por período ----
-    // Un registro por cubo con el gasto de cada grupo, para el apilado.
+    // Un registro por cubo del lapso con el gasto de cada grupo, para el apilado.
     const bucketIndex = new Map<number, number>();
-    buckets.forEach((b, i) => bucketIndex.set(b.date.getTime(), i));
+    visible.forEach((b, i) => bucketIndex.set(b.date.getTime(), i));
 
-    const groupBreakdown: Record<string, number>[] = buckets.map(() => ({}));
+    const groupBreakdown: Record<string, number>[] = visible.map(() => ({}));
     for (const t of expenses) {
       const idx = bucketIndex.get(bucketStart(parseLocalDate(t.date), filters.grain).getTime());
       if (idx === undefined) continue;
@@ -251,20 +284,25 @@ export function useReportData(filters: ReportFilters) {
       groupBreakdown[idx][key] = (groupBreakdown[idx][key] || 0) + toPrimary(t.amount, t.currency_id);
     }
 
-    // ---- totales ----
-    const totalIncome = buckets.reduce((s, b) => s + b.income, 0);
-    const totalExpense = buckets.reduce((s, b) => s + b.expense, 0);
+    // ---- totales del lapso ----
+    const totalIncome = visible.reduce((s, b) => s + b.income, 0);
+    const totalExpense = visible.reduce((s, b) => s + b.expense, 0);
     const net = totalIncome - totalExpense;
-    const periods = buckets.length || 1;
+    const periods = visible.length || 1;
 
     return {
       currency,
+      /** Todos los períodos del rango: los usa Evolución para elegir el lapso. */
       buckets,
+      /** Los del lapso elegido: los usa el resto de la hoja. */
+      visible,
+      start,
+      end,
       byCategory,
       byGroup,
       byWallet,
       groupBreakdown,
-      count: filtered.length,
+      count: enVentana.length,
       totalIncome,
       totalExpense,
       net,
@@ -273,9 +311,9 @@ export function useReportData(filters: ReportFilters) {
       // Cuánto de cada peso que entra queda. Sin ingresos no es 0: es indefinido.
       savingsRate: totalIncome > 0 ? (net / totalIncome) * 100 : null,
       rangeLabel:
-        buckets.length > 0
-          ? `${fullDate(buckets[0].date)} — ${fullDate(buckets[buckets.length - 1].date)}`
+        visible.length > 0
+          ? `${fullDate(visible[0].date)} — ${fullDate(visible[visible.length - 1].date)}`
           : '',
     };
-  }, [transactions, categories, accounts, currency, primaryCurrencyId, filters]);
+  }, [transactions, categories, accounts, currency, primaryCurrencyId, filters, window]);
 }

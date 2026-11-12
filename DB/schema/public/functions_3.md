@@ -1,9 +1,33 @@
 # Database Schema (Auto-generated)
-> Generated: 2026-10-06T19:29:03.615Z
+> Generated: 2026-11-12T17:52:18.578Z
 > Source: Supabase PostgreSQL (read-only introspection)
 > ⚠️ This file is auto-generated. Do NOT edit manually.
 
-## [PUBLIC] Functions (chunk 3: transferir_categoria — workspace_role)
+## [PUBLIC] Functions (chunk 3: transaction_fingerprint — workspace_role)
+
+### `transaction_fingerprint(p_wallet uuid, p_date timestamp with time zone, p_amount numeric, p_type text, p_description text)`
+
+- **Returns**: text
+- **Kind**: function | IMMUTABLE | SECURITY INVOKER
+
+<details><summary>Source</summary>
+
+```sql
+CREATE OR REPLACE FUNCTION public.transaction_fingerprint(p_wallet uuid, p_date timestamp with time zone, p_amount numeric, p_type text, p_description text)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE PARALLEL SAFE
+AS $function$
+    SELECT concat_ws('|',
+        to_char(p_date AT TIME ZONE 'UTC', 'YYYY-MM-DD'),
+        to_char(abs(p_amount), 'FM9999999999990.00'),
+        coalesce(p_wallet::text, ''),
+        p_type,
+        public.normalizar_texto(p_description)
+    )
+$function$
+```
+</details>
 
 ### `transferir_categoria(origen uuid, destino uuid)` 🔐
 
@@ -76,8 +100,12 @@ BEGIN
     END IF;
 
     SELECT jsonb_build_object(
-        'movimientos',         (SELECT count(*) FROM public.transactions t WHERE t.wallet_id = billetera AND t.deleted_at IS NULL),
-        'movimientos_de_baja', (SELECT count(*) FROM public.transactions t WHERE t.wallet_id = billetera AND t.deleted_at IS NOT NULL),
+        'movimientos',         (SELECT count(*) FROM public.transactions t
+                                 WHERE (t.wallet_id = billetera OR t.destination_wallet_id = billetera)
+                                   AND t.deleted_at IS NULL),
+        'movimientos_de_baja', (SELECT count(*) FROM public.transactions t
+                                 WHERE (t.wallet_id = billetera OR t.destination_wallet_id = billetera)
+                                   AND t.deleted_at IS NOT NULL),
         'arqueos',             (SELECT count(*) FROM public.wallet_reconciliations r WHERE r.wallet_id = billetera AND r.deleted_at IS NULL),
         'reglas',              (SELECT count(*) FROM public.import_rules i WHERE i.wallet_id = billetera AND i.deleted_at IS NULL),
         'subcuentas',          (SELECT count(*) FROM public.wallets h WHERE h.parent_id = billetera AND h.deleted_at IS NULL),
@@ -273,12 +301,24 @@ BEGIN
          WHERE (id = w OR parent_id = w) AND deleted_at IS NULL
     )
     SELECT COALESCE(SUM(a.initial_balance), 0)
+         -- Lo que sale o entra por la billetera de la fila.
          + COALESCE((
              SELECT SUM(
                  CASE WHEN t.type IN ('income', 'contribution') THEN t.amount ELSE -t.amount END
              )
                FROM public.transactions t
               WHERE t.wallet_id IN (SELECT id FROM alcance)
+                AND t.workspace_id = v_ws
+                AND t.deleted_at IS NULL
+                AND COALESCE(t.settles_at, t.date) <= at_time
+           ), 0)
+         -- Lo que entra por transferencia desde otra billetera (DB/051).
+         + COALESCE((
+             SELECT SUM(t.amount)
+               FROM public.transactions t
+              WHERE t.destination_wallet_id IN (SELECT id FROM alcance)
+                AND t.type = 'transfer'
+                AND t.workspace_id = v_ws
                 AND t.deleted_at IS NULL
                 AND COALESCE(t.settles_at, t.date) <= at_time
            ), 0)

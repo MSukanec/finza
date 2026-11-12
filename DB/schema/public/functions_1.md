@@ -1,9 +1,9 @@
 # Database Schema (Auto-generated)
-> Generated: 2026-10-06T19:29:03.615Z
+> Generated: 2026-11-12T17:52:18.578Z
 > Source: Supabase PostgreSQL (read-only introspection)
 > ⚠️ This file is auto-generated. Do NOT edit manually.
 
-## [PUBLIC] Functions (chunk 1: activity_authors — handle_new_workspace)
+## [PUBLIC] Functions (chunk 1: activity_authors — handle_new_user)
 
 ### `activity_authors(ws uuid)` 🔐
 
@@ -244,6 +244,10 @@ BEGIN
         END IF;
 
         UPDATE public.transactions SET wallet_id = reemplazo WHERE wallet_id = billetera;
+        -- Lo que recibía por transferencia lo recibe ahora la que la reemplaza
+        -- (DB/051). Si la transferencia era entre las dos, queda de una
+        -- billetera a sí misma: no mueve plata, igual que antes de fusionarlas.
+        UPDATE public.transactions SET destination_wallet_id = reemplazo WHERE destination_wallet_id = billetera;
         UPDATE public.wallet_reconciliations SET wallet_id = reemplazo WHERE wallet_id = billetera;
         UPDATE public.import_rules SET wallet_id = reemplazo WHERE wallet_id = billetera;
 
@@ -444,6 +448,54 @@ $function$
 ```
 </details>
 
+### `check_destino_de_transferencia()` 🔐
+
+- **Returns**: trigger
+- **Kind**: function | VOLATILE | SECURITY DEFINER
+
+<details><summary>Source</summary>
+
+```sql
+CREATE OR REPLACE FUNCTION public.check_destino_de_transferencia()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+DECLARE
+    v_dest public.wallets%ROWTYPE;
+BEGIN
+    IF NEW.destination_wallet_id IS NULL THEN
+        RETURN NEW;
+    END IF;
+
+    SELECT * INTO v_dest FROM public.wallets
+     WHERE id = NEW.destination_wallet_id AND deleted_at IS NULL;
+
+    -- Mismo mensaje para "no existe" y "es de otro espacio": distinguirlos
+    -- convertiría el trigger en un detector de billeteras ajenas.
+    IF NOT FOUND OR v_dest.workspace_id <> NEW.workspace_id THEN
+        RAISE EXCEPTION 'La billetera de destino no existe en este espacio';
+    END IF;
+
+    -- Igual que el origen (DB/037): una billetera que agrupa no recibe
+    -- movimientos, los reciben sus cajas.
+    IF EXISTS (SELECT 1 FROM public.wallets h WHERE h.parent_id = v_dest.id AND h.deleted_at IS NULL) THEN
+        RAISE EXCEPTION 'La billetera "%" agrupa subcuentas: la transferencia va a una de sus cajas', v_dest.name;
+    END IF;
+
+    -- El monto es uno solo: sale y entra lo mismo. Entre monedas distintas
+    -- haría falta una cotización que la fila no tiene.
+    IF upper(v_dest.currency_code) <> upper(NEW.currency_code) THEN
+        RAISE EXCEPTION 'No se puede transferir de % a %: son monedas distintas', NEW.currency_code, v_dest.currency_code;
+    END IF;
+
+    RETURN NEW;
+END;
+$function$
+```
+</details>
+
 ### `check_wallet_depth()`
 
 - **Returns**: trigger
@@ -555,15 +607,16 @@ BEGIN
         FROM public.wallets w JOIN _wmap wm ON wm.old_id = w.id;
 
     INSERT INTO public.transactions
-        (id, user_id, wallet_id, category_id, type, amount, currency_code, exchange_rate,
+        (id, user_id, wallet_id, destination_wallet_id, category_id, type, amount, currency_code, exchange_rate,
          description, date, related_transaction_id, invoiced_at, import_batch, deleted_at,
          is_checkpoint, period_month, workspace_id)
-        SELECT tm.new_id, v_user, wm.new_id, cm.new_id, t.type, t.amount, t.currency_code, t.exchange_rate,
+        SELECT tm.new_id, v_user, wm.new_id, wd.new_id, cm.new_id, t.type, t.amount, t.currency_code, t.exchange_rate,
                t.description, t.date, NULL, t.invoiced_at, t.import_batch, t.deleted_at,
                t.is_checkpoint, t.period_month, v_new
         FROM public.transactions t
         JOIN _tmap tm ON tm.old_id = t.id
         LEFT JOIN _wmap wm ON wm.old_id = t.wallet_id
+        LEFT JOIN _wmap wd ON wd.old_id = t.destination_wallet_id
         LEFT JOIN _cmap cm ON cm.old_id = t.category_id;
 
     UPDATE public.transactions nt
@@ -761,30 +814,6 @@ BEGIN
        SET accepted_at = now()
      WHERE lower(email) = lower(NEW.email) AND accepted_at IS NULL;
 
-    RETURN NEW;
-END;
-$function$
-```
-</details>
-
-### `handle_new_workspace()` 🔐
-
-- **Returns**: trigger
-- **Kind**: function | VOLATILE | SECURITY DEFINER
-
-<details><summary>Source</summary>
-
-```sql
-CREATE OR REPLACE FUNCTION public.handle_new_workspace()
- RETURNS trigger
- LANGUAGE plpgsql
- SECURITY DEFINER
- SET search_path TO 'public', 'pg_temp'
-AS $function$
-BEGIN
-    INSERT INTO public.workspace_members (workspace_id, user_id, role)
-    VALUES (NEW.id, NEW.user_id, 'owner')
-    ON CONFLICT (workspace_id, user_id) DO NOTHING;
     RETURN NEW;
 END;
 $function$

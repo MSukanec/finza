@@ -271,7 +271,14 @@ export interface Transaction {
    */
   reference?: string | null;
   account_id: string;
-  destination_account_id: string | null; // For transfers
+  /**
+   * Sólo en transferencias: la billetera que recibe (`destination_wallet_id`).
+   *
+   * Una transferencia es UNA fila (DB/051): vive en la billetera de origen,
+   * que resta, y la de destino suma. Las viejas de dos filas no tienen destino:
+   * cada pata pesa en su billetera por el signo de su monto.
+   */
+  destination_account_id: string | null;
   description: string;
   status: 'draft' | 'warning' | 'reviewed';
   /**

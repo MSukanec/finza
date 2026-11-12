@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useFinanceStore } from '@/stores/finance-store';
-import { formatMoney } from '@/lib/money';
+import { formatMoney, montoParaMostrar } from '@/lib/money';
 import { cn, parseLocalDate } from '@/lib/utils';
 import { ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Receipt, HandCoins, Landmark } from 'lucide-react';
 import { Panel } from '@/components/ui/panel';
@@ -72,15 +72,13 @@ export function RecentTransactions() {
             const Icon = TYPE_ICON[type];
             const category = categories.find((c) => c.id === tx.category_id);
             const account = accounts.find((a) => a.id === tx.account_id);
+            const destination = tx.destination_account_id
+              ? accounts.find((a) => a.id === tx.destination_account_id)
+              : undefined;
             const currency = currencies.find((c) => c.id === tx.currency_id) || currencies[0];
             const title = tx.description?.trim() || category?.name || 'Transferencia';
-            // El signo sigue a la caja: un aporte entra, un retiro sale.
-            const sign =
-              type === 'income' || type === 'contribution'
-                ? '+'
-                : type === 'expense' || type === 'withdrawal'
-                  ? '−'
-                  : '';
+            // El signo sigue a la caja; las transferencias, sin signo.
+            const { signo, monto } = montoParaMostrar(tx);
 
             return (
               <Link
@@ -101,6 +99,7 @@ export function RecentTransactions() {
                   <p className="truncate text-[15px] font-medium leading-tight">{title}</p>
                   <p className="mt-1 truncate text-xs text-muted-foreground">
                     {account?.name || 'Sin billetera'}
+                    {destination && ` → ${destination.name}`}
                   </p>
                 </div>
 
@@ -111,7 +110,7 @@ export function RecentTransactions() {
                       AMOUNT_TONE[type]
                     )}
                   >
-                    {sign} {formatMoney(tx.amount, currency)}
+                    {signo} {formatMoney(monto, currency)}
                   </p>
                   <p className="mt-1 text-xs text-muted-foreground tabular-nums">
                     {parseLocalDate(tx.date).toLocaleDateString('es-AR', {

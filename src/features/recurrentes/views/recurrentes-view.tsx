@@ -2,7 +2,7 @@
 
 import { useFinanceStore } from '@/stores/finance-store';
 import { useUIStore } from '@/stores/ui-store';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Panel, Kpi } from '@/components/ui/panel';
 import { Picker } from '@/components/ui/picker';
 import { Repeat, ChevronDown, ChevronRight, Plus, Calendar, Layers, ArrowDownUp , CalendarDays } from 'lucide-react';
@@ -12,7 +12,21 @@ import { parseLocalDate, cn } from '@/lib/utils';
 
 const MONTHS = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
 
-const GRID = 'grid grid-cols-[minmax(150px,1.4fr)_repeat(12,minmax(2.75rem,1fr))] gap-1';
+/**
+ * Las columnas van por `style` y no por clase: el ancho de "Concepto" lo elige
+ * la persona (o se ajusta al nombre más largo), y cada fila es su propia grilla,
+ * así que todas tienen que recibir el mismo número para quedar alineadas.
+ */
+const GRID = 'grid gap-1';
+const MES_MIN_PX = 44; // 2.75rem
+const GAP_PX = 4;
+
+/** Límites del ancho de "Concepto". Más angosto no se lee; más ancho tapa los meses. */
+const ANCHO_MIN = 140;
+const ANCHO_MAX = 560;
+const CLAVE_ANCHO = 'finza:recurrentes:ancho-concepto';
+
+const acotar = (n: number) => Math.round(Math.min(ANCHO_MAX, Math.max(ANCHO_MIN, n)));
 
 const formatStrCurrency = (amount: number, currency: string) =>
   new Intl.NumberFormat('es-AR', { style: 'currency', currency: currency.toUpperCase() || 'ARS' }).format(amount);
@@ -20,7 +34,31 @@ const formatStrCurrency = (amount: number, currency: string) =>
 const formatCell = (amount: number, currency: string) =>
   new Intl.NumberFormat('es-AR', { style: 'currency', currency: currency.toUpperCase() || 'ARS', minimumFractionDigits: 0, maximumFractionDigits: 0 }).format(amount);
 
+const porNombre = (a: { name: string }, b: { name: string }) =>
+  a.name.localeCompare(b.name, 'es', { sensitivity: 'base' });
+
 type Cell = { amount: number; txs: any[] };
+
+/**
+ * Cuánto ocupa el texto más largo de la columna, medido con la fuente real.
+ * Con un ancho fijo los nombres largos ("Expensas edificio Av. Libertador")
+ * quedaban cortados y no se leía qué era cada fila.
+ */
+function medirAnchoConcepto(
+  filas: { texto: string; peso: number; px: number; extra: number }[]
+): number | null {
+  if (typeof document === 'undefined') return null;
+  const ctx = document.createElement('canvas').getContext('2d');
+  if (!ctx) return null;
+  const familia = getComputedStyle(document.body).fontFamily || 'sans-serif';
+  let max = 0;
+  for (const f of filas) {
+    ctx.font = `${f.peso} ${f.px}px ${familia}`;
+    max = Math.max(max, ctx.measureText(f.texto).width + f.extra);
+  }
+  // Un respiro para que el texto no quede pegado al primer mes.
+  return acotar(Math.ceil(max) + 8);
+}
 
 export function RecurrentesView() {
   const transactions = useFinanceStore((s) => s.transactions);
@@ -90,13 +128,23 @@ export function RecurrentesView() {
 
   const globalTotal = useMemo(() => monthlyTotals.reduce((a, b) => a + b, 0), [monthlyTotals]);
 
-  // Grouped view: groups sorted by spend desc; categories within sorted by spend desc
+  /**
+   * Vista agrupada: los grupos, del que más gasta al que menos; adentro de cada
+   * uno, las categorías en orden ALFABÉTICO. Antes iban por gasto, y una
+   * categoría cambiaba de lugar cada vez que se cargaba un pago: no había forma
+   * de encontrarla a ojo.
+   *
+   * Se agrupa por `group_id`, no por el nombre: el texto llegó a estar
+   * desincronizado (DB/047).
+   */
   const groups = useMemo(() => {
-    const map = new Map<string, { name: string; cats: any[]; monthly: number[]; total: number }>();
+    const map = new Map<string, { key: string; name: string; cats: any[]; monthly: number[]; total: number }>();
     for (const cat of recurringCategories) {
-      const name = cat.group_name || 'General';
-      if (!map.has(name)) map.set(name, { name, cats: [], monthly: new Array(12).fill(0), total: 0 });
-      const g = map.get(name)!;
+      const key = cat.group_id || cat.group_name || 'General';
+      if (!map.has(key)) {
+        map.set(key, { key, name: cat.group_name || 'General', cats: [], monthly: new Array(12).fill(0), total: 0 });
+      }
+      const g = map.get(key)!;
       g.cats.push(cat);
       (cells[cat.id] || []).forEach((c, i) => {
         g.monthly[i] += c.amount;
@@ -104,13 +152,13 @@ export function RecurrentesView() {
       });
     }
     const arr = Array.from(map.values());
-    arr.forEach((g) => g.cats.sort((a, b) => catTotal(b.id) - catTotal(a.id) || a.name.localeCompare(b.name)));
-    arr.sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
+    arr.forEach((g) => g.cats.sort(porNombre));
+    arr.sort((a, b) => b.total - a.total || porNombre(a, b));
     return arr;
   }, [recurringCategories, cells]);
 
   const flatCats = useMemo(
-    () => [...recurringCategories].sort((a, b) => a.name.localeCompare(b.name)),
+    () => [...recurringCategories].sort(porNombre),
     [recurringCategories]
   );
 
@@ -123,44 +171,133 @@ export function RecurrentesView() {
     return Array.from(years).sort((a, b) => parseInt(b) - parseInt(a));
   }, [transactions]);
 
-  const toggleGroup = (name: string) =>
+  // ------------------------------------------------------- ancho de "Concepto"
+  //
+  // Por defecto se ajusta al nombre más largo. Arrastrando el borde del
+  // encabezado se elige otro, que se recuerda en este navegador; doble clic en
+  // el borde vuelve al automático.
+
+  const [anchoManual, setAnchoManual] = useState<number | null>(null);
+  const [anchoAuto, setAnchoAuto] = useState(220);
+  const ancho = anchoManual ?? anchoAuto;
+
+  // Después del montaje para no romper la hidratación con el valor guardado.
+  useEffect(() => {
+    try {
+      const guardado = Number(localStorage.getItem(CLAVE_ANCHO));
+      if (guardado > 0) setAnchoManual(acotar(guardado));
+    } catch {
+      /* storage bloqueado: queda el automático */
+    }
+  }, []);
+
+  useEffect(() => {
+    const filas = [
+      ...recurringCategories.flatMap((c) => {
+        const total = catTotal(c.id);
+        return [
+          // Nombre: font-medium text-sm, con pl-3 + pr-2.
+          { texto: c.name, peso: 500, px: 14, extra: 20 },
+          // Total anual debajo: text-[11px].
+          {
+            texto: total > 0 ? `${formatStrCurrency(total, primaryCurrencyId)} / año` : 'Sin pagos',
+            peso: 400,
+            px: 11,
+            extra: 20,
+          },
+        ];
+      }),
+      ...groups.flatMap((g) => [
+        // Grupo: chevron (16) + huecos (6 + 6) + "(n)" + pl-2 + pr-2.
+        { texto: `${g.name} (${g.cats.length})`, peso: 600, px: 14, extra: 16 + 12 + 16 },
+      ]),
+    ];
+    const medir = () => {
+      const medido = medirAnchoConcepto(filas);
+      if (medido) setAnchoAuto(medido);
+    };
+    medir();
+    // La fuente web puede llegar después del primer render y medir distinto.
+    let vivo = true;
+    document.fonts?.ready.then(() => vivo && medir()).catch(() => {});
+    return () => {
+      vivo = false;
+    };
+    // `catTotal` deriva de `cells`.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recurringCategories, groups, cells, primaryCurrencyId]);
+
+  const fijarAncho = (valor: number | null) => {
+    const nuevo = valor === null ? null : acotar(valor);
+    setAnchoManual(nuevo);
+    try {
+      if (nuevo === null) localStorage.removeItem(CLAVE_ANCHO);
+      else localStorage.setItem(CLAVE_ANCHO, String(nuevo));
+    } catch {
+      /* ignorado a propósito */
+    }
+  };
+
+  const arrastre = useRef<{ x: number; desde: number; ultimo: number } | null>(null);
+
+  const gridStyle: CSSProperties = {
+    gridTemplateColumns: `${ancho}px repeat(12, minmax(${MES_MIN_PX}px, 1fr))`,
+  };
+  // Lo mínimo para que los doce meses no se aprieten: si no entra, aparece la
+  // barra horizontal en vez de encimarse.
+  const anchoMinimo = Math.max(840, ancho + 12 * MES_MIN_PX + 12 * GAP_PX + 32);
+
+  const toggleGroup = (key: string) =>
     setCollapsed((prev) => {
       const next = new Set(prev);
-      next.has(name) ? next.delete(name) : next.add(name);
+      next.has(key) ? next.delete(key) : next.add(key);
       return next;
     });
 
-  const handleCellClick = (cat: any, monthIdx: number, cell: Cell) => {
+  /**
+   * Tocar una celda AGREGA un pago de ese mes: abre el formulario de un
+   * movimiento nuevo con todo lo que ya se sabe —tipo, categoría, período,
+   * billetera de la última vez— y nada más.
+   *
+   * Antes, si el mes ya tenía un pago, abría ESE pago para editarlo: cargar un
+   * segundo pago del mismo mes pisaba el primero. Los pagos existentes se
+   * corrigen desde Movimientos.
+   */
+  const handleCellClick = (cat: any) => (monthIdx: number) => {
     const mm = String(monthIdx + 1).padStart(2, '0');
-    const period = `${selectedYear}-${mm}`;
-    if (cell.txs.length > 0) {
-      const tx = [...cell.txs].sort(
-        (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
-      )[0];
-      openSheet('edit-transaction', { transaction: tx });
-    } else {
-      const isCurrent = isCurrentYear && monthIdx === currentMonthIdx;
-      const date = isCurrent ? now.toISOString().split('T')[0] : `${selectedYear}-${mm}-01`;
-      openSheet('new-transaction', {
-        type: cat.type === 'income' ? 'income' : 'expense',
-        categoryId: cat.id,
-        groupName: cat.group_name || 'General',
-        periodMonth: period,
-        description: cat.name,
-        date,
-      });
-    }
+    const isCurrent = isCurrentYear && monthIdx === currentMonthIdx;
+    const hoy = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    // La última vez que se pagó esta categoría, en cualquier mes: de ahí sale
+    // la billetera, que casi siempre es la misma.
+    const ultimo = transactions.find((t) => t.category_id === cat.id);
+    openSheet('new-transaction', {
+      type: cat.type === 'income' ? 'income' : 'expense',
+      categoryId: cat.id,
+      groupName: cat.group_name || 'General',
+      periodMonth: `${selectedYear}-${mm}`,
+      description: cat.name,
+      date: isCurrent ? hoy : `${selectedYear}-${mm}-01`,
+      accountId: ultimo?.account_id,
+    });
+  };
+
+  const celdaTitulo = (cat: any, idx: number, cell: Cell) => {
+    const mes = `${MONTHS[idx]} ${selectedYear}`;
+    if (cell.amount === 0) return `Registrar ${cat.name} · ${mes}`;
+    const pagos = cell.txs.length === 1 ? '1 pago' : `${cell.txs.length} pagos`;
+    return `${cat.name} · ${mes}: ${formatStrCurrency(cell.amount, primaryCurrencyId)} (${pagos}). Tocá para agregar otro pago.`;
   };
 
   // --- Renderers ---
   const renderCategoryRow = (cat: any) => {
     const row = cells[cat.id] || [];
     const total = catTotal(cat.id);
+    const agregar = handleCellClick(cat);
     return (
-      <div key={cat.id} className={cn(GRID, 'group items-stretch rounded-xl hover:bg-accent/40 transition-colors')}>
+      <div key={cat.id} style={gridStyle} className={cn(GRID, 'group items-stretch rounded-xl hover:bg-accent/40 transition-colors')}>
         <div className="min-w-0 flex flex-col justify-center py-2 pl-3 pr-2">
           <span className="font-medium text-sm truncate" title={cat.name}>{cat.name}</span>
-          <span className="text-[11px] text-muted-foreground tabular-nums">
+          <span className="text-[11px] text-muted-foreground tabular-nums truncate">
             {total > 0 ? formatStrCurrency(total, primaryCurrencyId) + ' / año' : 'Sin pagos'}
           </span>
         </div>
@@ -170,12 +307,8 @@ export function RecurrentesView() {
           return (
             <button
               key={idx}
-              onClick={() => handleCellClick(cat, idx, cell)}
-              title={
-                isEmpty
-                  ? `Registrar ${cat.name} · ${MONTHS[idx]} ${selectedYear}`
-                  : `${formatStrCurrency(cell.amount, primaryCurrencyId)} · tocá para editar`
-              }
+              onClick={() => agregar(idx)}
+              title={celdaTitulo(cat, idx, cell)}
               className={cn(
                 'relative min-h-[42px] rounded-lg flex items-center justify-center text-[11px] font-semibold tabular-nums transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
                 isEmpty
@@ -207,6 +340,7 @@ export function RecurrentesView() {
       {flatCats.map((cat: any) => {
         const row = cells[cat.id] || [];
         const total = catTotal(cat.id);
+        const agregar = handleCellClick(cat);
         return (
           <div key={cat.id} className="rounded-2xl bg-card p-3 shadow-soft-xs">
             <div className="mb-2 flex items-baseline justify-between gap-2">
@@ -223,8 +357,8 @@ export function RecurrentesView() {
                 return (
                   <button
                     key={idx}
-                    onClick={() => handleCellClick(cat, idx, cell)}
-                    aria-label={`${cat.name} · ${MONTHS[idx]} ${selectedYear}`}
+                    onClick={() => agregar(idx)}
+                    aria-label={celdaTitulo(cat, idx, cell)}
                     className={cn(
                       'flex min-h-[46px] flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-semibold tabular-nums transition-colors',
                       isEmpty
@@ -246,8 +380,51 @@ export function RecurrentesView() {
   );
 
   const monthHeader = (
-    <div className={cn(GRID, 'mb-1 sticky top-0')}>
-      <div className="flex items-end pl-3 pb-2 text-xs font-medium text-muted-foreground">Concepto</div>
+    <div style={gridStyle} className={cn(GRID, 'mb-1 sticky top-0')}>
+      <div className="relative flex items-end pl-3 pb-2 text-xs font-medium text-muted-foreground">
+        Concepto
+        {/* El borde de la columna: se arrastra para cambiar el ancho, doble
+            clic vuelve a ajustarse al texto. Con el teclado, flechas. */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Ancho de la columna Concepto"
+          aria-valuenow={ancho}
+          aria-valuemin={ANCHO_MIN}
+          aria-valuemax={ANCHO_MAX}
+          tabIndex={0}
+          title="Arrastrá para cambiar el ancho · doble clic para ajustarlo al texto"
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            arrastre.current = { x: e.clientX, desde: ancho, ultimo: ancho };
+          }}
+          onPointerMove={(e) => {
+            const a = arrastre.current;
+            if (!a) return;
+            a.ultimo = acotar(a.desde + e.clientX - a.x);
+            setAnchoManual(a.ultimo);
+          }}
+          onPointerUp={() => {
+            const a = arrastre.current;
+            arrastre.current = null;
+            if (a && a.ultimo !== a.desde) fijarAncho(a.ultimo);
+          }}
+          onPointerCancel={() => {
+            arrastre.current = null;
+          }}
+          onDoubleClick={() => fijarAncho(null)}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowLeft') fijarAncho(ancho - 16);
+            else if (e.key === 'ArrowRight') fijarAncho(ancho + 16);
+            else return;
+            e.preventDefault();
+          }}
+          className="group/borde absolute inset-y-0 -right-2 z-10 flex w-4 cursor-col-resize touch-none items-center justify-center outline-none focus-visible:ring-2 focus-visible:ring-ring/40 rounded"
+        >
+          <span className="h-5 w-0.5 rounded-full bg-border transition-colors group-hover/borde:bg-primary/60 group-focus-visible/borde:bg-primary/60" />
+        </div>
+      </div>
       {MONTHS.map((m, idx) => {
         const isCurrent = isCurrentYear && idx === currentMonthIdx;
         return (
@@ -268,7 +445,7 @@ export function RecurrentesView() {
   return (
     <PageLayout
       title="Gastos recurrentes"
-      description="Tu mapa anual de pagos fijos. Tocá una celda para registrarlo o editarlo."
+      description="Tu mapa anual de pagos fijos. Tocá una celda para registrar un pago de ese mes."
       icon={Repeat}
       actions={
         <div className="flex items-center gap-2">
@@ -341,18 +518,19 @@ export function RecurrentesView() {
             <>
             {mobileList}
             <ScrollArea className="hidden w-full md:block">
-              <div className="min-w-[840px] p-4">
+              <div className="p-4" style={{ minWidth: anchoMinimo }}>
                 {monthHeader}
 
                 {viewMode === 'grouped' ? (
                   <div className="space-y-2 mt-1">
                     {groups.map((g) => {
-                      const isCollapsed = collapsed.has(g.name);
+                      const isCollapsed = collapsed.has(g.key);
                       return (
-                        <div key={g.name} className="rounded-xl overflow-hidden">
+                        <div key={g.key} className="rounded-xl overflow-hidden">
                           {/* Group header row */}
                           <button
-                            onClick={() => toggleGroup(g.name)}
+                            onClick={() => toggleGroup(g.key)}
+                            style={gridStyle}
                             className={cn(GRID, 'w-full items-center bg-accent/50 hover:bg-accent transition-colors rounded-xl text-left')}
                           >
                             <div className="flex items-center gap-1.5 min-w-0 py-2.5 pl-2 pr-2">
@@ -361,7 +539,7 @@ export function RecurrentesView() {
                               ) : (
                                 <ChevronDown className="size-4 text-muted-foreground shrink-0" />
                               )}
-                              <span className="font-semibold text-sm truncate">{g.name}</span>
+                              <span className="font-semibold text-sm truncate" title={g.name}>{g.name}</span>
                               <span className="text-[11px] text-muted-foreground shrink-0">({g.cats.length})</span>
                             </div>
                             {g.monthly.map((amount, idx) => {
@@ -398,7 +576,7 @@ export function RecurrentesView() {
                 )}
 
                 {/* Footer total row */}
-                <div className={cn(GRID, 'mt-3 pt-3 border-t border-border/60 items-center')}>
+                <div style={gridStyle} className={cn(GRID, 'mt-3 pt-3 border-t border-border/60 items-center')}>
                   <div className="flex items-center pl-3 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
                     Total mensual
                   </div>

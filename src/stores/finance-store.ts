@@ -104,6 +104,14 @@ export function withBalances(accounts: Account[], transactions: Transaction[]): 
     // restan. Un aporte mueve caja aunque no sea resultado.
     const d = signoEnCaja(tx.type) * Number(tx.amount);
     delta.set(tx.account_id, (delta.get(tx.account_id) ?? 0) + d);
+
+    // Una transferencia es una sola fila (DB/051): resta en el origen —arriba,
+    // como cualquier transferencia— y suma acá en el destino. Misma cuenta que
+    // `wallet_expected_balance`.
+    if (tx.type === 'transfer' && tx.destination_account_id) {
+      const destino = tx.destination_account_id;
+      delta.set(destino, (delta.get(destino) ?? 0) + Number(tx.amount));
+    }
   }
 
   const propio = accounts.map((a) => ({
@@ -670,6 +678,7 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
       accounts as Account[],
       txs.map((t: any) => ({
         account_id: t.wallet_id,
+        destination_account_id: t.destination_wallet_id ?? null,
         amount: Number(t.amount),
         type: t.type,
         date: t.date,
@@ -747,7 +756,10 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
         settles_at: t.settles_at ?? null,
         reference: t.reference ?? null,
         account_id: t.wallet_id,
-        destination_account_id: t.related_transaction_id ? t.related_transaction_id : null,
+        // Antes esto copiaba `related_transaction_id`, que es el id de OTRO
+        // movimiento y no de una billetera: al editar una transferencia el
+        // "Hasta" aparecía vacío.
+        destination_account_id: t.destination_wallet_id ?? null,
         description: t.description,
         date: t.date,
         period_month: t.period_month,
@@ -1197,8 +1209,10 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
     // responde ni queda un id provisorio dando vueltas.
     const id = crypto.randomUUID();
     const date = tx.date || nowIso();
-    const isTransfer = tx.type === 'transfer' && !!tx.destination_account_id;
-    const pairId = isTransfer ? crypto.randomUUID() : null;
+    // Una transferencia es UNA fila (DB/051): vive en la billetera de origen y
+    // dice a cuál fue. Antes se escribían dos —la entrante con monto negativo—
+    // y la lista mostraba el origen en positivo y el destino en negativo.
+    const destino = tx.type === 'transfer' ? tx.destination_account_id ?? null : null;
 
     const local: Transaction = {
       id,
@@ -1209,7 +1223,7 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
       category_id: tx.category_id || null,
       partner_id: tx.partner_id ?? null,
       account_id: tx.account_id,
-      destination_account_id: tx.destination_account_id ?? null,
+      destination_account_id: destino,
       description: tx.description,
       status: 'draft',
       date,
@@ -1220,61 +1234,32 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
       created_at: nowIso(),
     };
 
-    // La pata entrante de una transferencia con monto negativo: así el saldo de
-    // la billetera destino sube igual que lo hace en hydrate().
-    const localPair: Transaction | null = pairId
-      ? {
-          ...local,
-          id: pairId,
-          account_id: tx.destination_account_id,
-          destination_account_id: null,
-          amount: -Math.abs(tx.amount),
-          description: `Transferencia entrante: ${tx.description}`,
-        }
-      : null;
-
-    const base = {
-      user_id: appUserId,
-      ...wsPatch(currentWorkspaceId),
-      category_id: tx.category_id || null,
-      // Sólo los aportes y retiros llevan socio. La base lo exige con un CHECK.
-      partner_id: tx.partner_id ?? null,
-      // NULL = contado. Sólo se guarda cuando el pago es a plazo.
-      settles_at: tx.settles_at || null,
-      reference: tx.reference || null,
-      currency_code: tx.currency_id.toUpperCase(),
-      date,
-    };
-
     const escritura = optimistic(
       'transactions',
-      (list) => byDateDesc([local, ...(localPair ? [localPair] : []), ...list]),
-      (list) => list.filter((t: Transaction) => t.id !== id && t.id !== pairId),
+      (list) => byDateDesc([local, ...list]),
+      (list) => list.filter((t: Transaction) => t.id !== id),
       async () => {
         const { error } = await supabase.from('transactions').insert({
-          ...base,
           id,
+          user_id: appUserId,
+          ...wsPatch(currentWorkspaceId),
           wallet_id: tx.account_id,
+          destination_wallet_id: destino,
           type: tx.type,
           amount: tx.amount,
+          category_id: tx.category_id || null,
+          // Sólo los aportes y retiros llevan socio. La base lo exige con un CHECK.
+          partner_id: tx.partner_id ?? null,
+          // NULL = contado. Sólo se guarda cuando el pago es a plazo.
+          settles_at: tx.settles_at || null,
+          reference: tx.reference || null,
+          currency_code: tx.currency_id.toUpperCase(),
           description: tx.description,
+          date,
           period_month: tx.period_month || null,
           invoiced_at: tx.invoiced_at || null,
         });
         if (error) throw error;
-
-        if (localPair) {
-          const { error: pairError } = await supabase.from('transactions').insert({
-            ...base,
-            id: pairId,
-            wallet_id: tx.destination_account_id,
-            type: 'transfer',
-            amount: -Math.abs(tx.amount),
-            description: localPair.description,
-            related_transaction_id: id,
-          });
-          if (pairError) throw pairError;
-        }
       },
       'No se pudo guardar el movimiento.'
     );
@@ -1300,6 +1285,11 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
     if (data.settles_at !== undefined) patch.settles_at = data.settles_at || null;
     if (data.reference !== undefined) patch.reference = data.reference || null;
     if (data.account_id) patch.wallet_id = data.account_id;
+    // Va siempre que venga, también en null: al pasar una transferencia a
+    // gasto el destino tiene que irse, o la base la rechaza (DB/051).
+    if (data.destination_account_id !== undefined) {
+      patch.destination_wallet_id = data.destination_account_id;
+    }
     if (data.description !== undefined) patch.description = data.description;
     if (data.date) patch.date = data.date;
     if (data.period_month !== undefined) patch.period_month = data.period_month;

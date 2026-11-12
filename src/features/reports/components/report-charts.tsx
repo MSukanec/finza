@@ -35,16 +35,14 @@ import { formatMoney } from '@/lib/money';
 import { METRICS, fullDate, type Bucket, type Metric, type Slice } from '../use-report-data';
 import type { Currency } from '@/lib/types';
 import {
-  ArrowLeftRight,
   Layers,
   Scale,
   TrendingUp,
-  Wallet,
-  Tags,
   LineChart as LineChartIcon,
 } from 'lucide-react';
 
 const METRIC_LABEL: Record<Metric, string> = {
+  both: 'Ingresos y egresos',
   income: 'Ingresos',
   expense: 'Egresos',
   net: 'Neto',
@@ -58,41 +56,63 @@ const bucketHeading = (_label: unknown, payload?: any[]) => {
 
 // ============================================================ 1. Evolución
 
+/**
+ * Evolución, y el lapso de toda la hoja.
+ *
+ * La barra de abajo elige el lapso, y ese lapso manda en todos los gráficos e
+ * indicadores de Reportes (ver `useReportData`). Arriba van los tres números
+ * que importan de ese lapso: cuánto entró, cuánto salió y qué quedó. Antes se
+ * veía sólo la métrica elegida —por defecto el neto—, y lo primero que alguien
+ * quiere saber de un período es el ingreso y el egreso.
+ */
 export function EvolutionChart({
   buckets,
+  start,
+  end,
   metric,
   onMetricChange,
   currency,
   showAvg,
-  window,
+  windowed,
   onWindowChange,
 }: {
+  /** Todos los períodos del rango: la barra de abajo elige entre ellos. */
   buckets: Bucket[];
+  /** El lapso elegido, ya acotado por `useReportData`. */
+  start: number;
+  end: number;
   metric: Metric;
   /** La métrica sólo afecta a esta tarjeta, así que el selector vive acá. */
   onMetricChange: (m: Metric) => void;
   currency: Currency;
   showAvg: boolean;
-  window: [number, number] | null;
+  /** Si hay un lapso elegido (para ofrecer "Ver todo"). */
+  windowed: boolean;
   onWindowChange: (w: [number, number] | null) => void;
 }) {
-  // Se acota en el render, no en un efecto: al cambiar un filtro el array nuevo
-  // puede ser más corto que la ventana guardada, y el Brush calculaba NaN con
-  // los índices viejos durante ese render intermedio.
-  const maxIndex = Math.max(0, buckets.length - 1);
-  const start = Math.min(Math.max(0, window?.[0] ?? 0), maxIndex);
-  const end = Math.min(Math.max(start, window?.[1] ?? maxIndex), maxIndex);
-
   const visible = buckets.slice(start, end + 1);
-  const total = visible.reduce((s, b) => s + b.value, 0);
-  const hasNegative = visible.some((b) => b.value < 0);
+  const income = visible.reduce((s, b) => s + b.income, 0);
+  const expense = visible.reduce((s, b) => s + b.expense, 0);
+  const net = income - expense;
 
-  const legend = showAvg
+  const both = metric === 'both';
+  const hasNegative = both
+    ? visible.some((b) => b.income < 0 || b.expense < 0)
+    : visible.some((b) => b.value < 0);
+  const conPromedio = showAvg && !both;
+  const opacidad = (i: number) => (i >= start && i <= end ? 1 : 0.18);
+
+  const legend = both
     ? [
-        { label: METRIC_LABEL[metric], color: TONE.neutral },
-        { label: 'Promedio móvil', color: 'var(--primary)' },
+        { label: 'Ingresos', color: TONE.income },
+        { label: 'Egresos', color: TONE.expense },
       ]
-    : [];
+    : conPromedio
+      ? [
+          { label: METRIC_LABEL[metric], color: TONE.neutral },
+          { label: 'Promedio móvil', color: 'var(--primary)' },
+        ]
+      : [];
 
   return (
     <ChartCard
@@ -106,7 +126,7 @@ export function EvolutionChart({
       legend={<ChartLegend items={legend} />}
       actions={
         <>
-          {window && (
+          {windowed && (
             <button
               onClick={() => onWindowChange(null)}
               className="text-xs text-muted-foreground underline underline-offset-4 transition-colors hover:text-foreground"
@@ -118,14 +138,32 @@ export function EvolutionChart({
             value={metric}
             onValueChange={(v) => onMetricChange(v as Metric)}
             options={METRICS.map((m) => ({ value: m.id, label: m.label }))}
-            className="h-8 w-[112px] text-xs"
+            className="h-8 w-[156px] text-xs"
           />
         </>
       }
     >
-      <p className="mb-4 text-3xl font-semibold tracking-tight tabular-nums md:text-4xl">
-        {formatMoney(total, currency)}
-      </p>
+      {/* Los tres del lapso, siempre, elija la métrica que elija. */}
+      <dl className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div>
+          <dt className="text-xs text-muted-foreground">Ingresos</dt>
+          <dd className="text-2xl font-semibold tracking-tight tabular-nums text-income md:text-3xl">
+            {formatMoney(income, currency)}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-xs text-muted-foreground">Egresos</dt>
+          <dd className="text-2xl font-semibold tracking-tight tabular-nums text-expense md:text-3xl">
+            {formatMoney(expense, currency)}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-xs text-muted-foreground">Resultado</dt>
+          <dd className="text-2xl font-semibold tracking-tight tabular-nums md:text-3xl">
+            {formatMoney(net, currency)}
+          </dd>
+        </div>
+      </dl>
 
       <div className="h-[300px] w-full">
         {buckets.length === 0 ? (
@@ -143,22 +181,39 @@ export function EvolutionChart({
                   <ChartTooltip
                     currency={currency}
                     labelFormatter={bucketHeading}
-                    nameFormatter={(n) => (n === 'avg' ? 'Promedio' : METRIC_LABEL[metric])}
+                    nameFormatter={(n) =>
+                      n === 'avg' ? 'Promedio' : n === 'value' ? METRIC_LABEL[metric] : n
+                    }
                   />
                 }
               />
-              <Bar dataKey="value" radius={[3, 3, 0, 0]} maxBarSize={22} isAnimationActive={false}>
-                {buckets.map((b, i) => (
-                  <Cell
-                    key={i}
-                    // El negativo se distingue por posición (bajo el cero); el
-                    // tono es refuerzo, no la única señal.
-                    fill={b.value < 0 ? TONE.expense : TONE.neutral}
-                    fillOpacity={i >= start && i <= end ? 1 : 0.18}
-                  />
-                ))}
-              </Bar>
-              {showAvg && (
+              {both ? (
+                <>
+                  <Bar dataKey="income" name="Ingresos" fill={TONE.income} radius={[3, 3, 0, 0]} maxBarSize={18} isAnimationActive={false}>
+                    {buckets.map((_, i) => (
+                      <Cell key={i} fillOpacity={opacidad(i)} />
+                    ))}
+                  </Bar>
+                  <Bar dataKey="expense" name="Egresos" fill={TONE.expense} radius={[3, 3, 0, 0]} maxBarSize={18} isAnimationActive={false}>
+                    {buckets.map((_, i) => (
+                      <Cell key={i} fillOpacity={opacidad(i)} />
+                    ))}
+                  </Bar>
+                </>
+              ) : (
+                <Bar dataKey="value" radius={[3, 3, 0, 0]} maxBarSize={22} isAnimationActive={false}>
+                  {buckets.map((b, i) => (
+                    <Cell
+                      key={i}
+                      // El negativo se distingue por posición (bajo el cero); el
+                      // tono es refuerzo, no la única señal.
+                      fill={b.value < 0 ? TONE.expense : TONE.neutral}
+                      fillOpacity={opacidad(i)}
+                    />
+                  ))}
+                </Bar>
+              )}
+              {conPromedio && (
                 <Line
                   type="monotone"
                   dataKey="avg"
@@ -190,45 +245,6 @@ export function EvolutionChart({
               />
               )}
             </ComposedChart>
-          </ResponsiveContainer>
-        )}
-      </div>
-    </ChartCard>
-  );
-}
-
-// ============================================================ 2. Ingresos vs egresos
-
-export function IncomeVsExpenseChart({ buckets, currency }: { buckets: Bucket[]; currency: Currency }) {
-  return (
-    <ChartCard
-      title="Ingresos vs egresos"
-      icon={ArrowLeftRight}
-      legend={
-        <ChartLegend
-          items={[
-            { label: 'Ingresos', color: TONE.income },
-            { label: 'Egresos', color: TONE.expense },
-          ]}
-        />
-      }
-    >
-      <div className="h-[260px] w-full">
-        {buckets.length === 0 ? (
-          <ChartEmpty />
-        ) : (
-          <ResponsiveContainer {...CHART_CONTAINER}>
-            <BarChart data={buckets} margin={{ top: 4, right: 8, bottom: 0, left: 8 }} barGap={2}>
-              <CartesianGrid {...GRID} />
-              <XAxis dataKey="label" {...AXIS} interval="preserveStartEnd" minTickGap={28} />
-              <YAxis orientation="right" width={56} {...AXIS} tickFormatter={compactNumber} />
-              <Tooltip
-                cursor={CURSOR_BAR}
-                content={<ChartTooltip currency={currency} labelFormatter={bucketHeading} />}
-              />
-              <Bar dataKey="income" name="Ingresos" fill={TONE.income} radius={[3, 3, 0, 0]} maxBarSize={18} isAnimationActive={false} />
-              <Bar dataKey="expense" name="Egresos" fill={TONE.expense} radius={[3, 3, 0, 0]} maxBarSize={18} isAnimationActive={false} />
-            </BarChart>
           </ResponsiveContainer>
         )}
       </div>

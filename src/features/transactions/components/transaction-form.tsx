@@ -80,6 +80,13 @@ export function TransactionForm() {
   const soloLectura = isEdit && !!editing && !puedeCambiar(editing, appUserId, previewRole ?? currentRole);
   const autor = editing?.user_id ? people[editing.user_id] : undefined;
 
+  /**
+   * Una pata de una transferencia vieja, de las que se guardaban en dos filas
+   * (antes de DB/051). Cambiar una sola pata descuadra el saldo: la otra sigue
+   * ahí moviendo plata. DB/052 las fusiona; esto cubre la que haya quedado.
+   */
+  const pataVieja = isEdit && editing?.type === 'transfer' && !editing?.destination_account_id;
+
   const [type, setType] = useState<TransactionType>('expense');
   // En el teléfono no se enfoca solo: el teclado taparía el formulario
   // antes de que se llegue a ver.
@@ -154,7 +161,9 @@ export function TransactionForm() {
       setCategoryId((d.categoryId as string) || '');
       setGroupName((d.groupName as string) || '');
       setDestinationAccountId('');
-      setAccountId('');
+      // Quien abre el formulario puede sugerir la billetera (Recurrentes usa
+      // la de la última vez que se pagó esa categoría).
+      setAccountId((d.accountId as string) || '');
     }
   }, [isOpen, editing, sheetData, categories]);
 
@@ -294,6 +303,12 @@ export function TransactionForm() {
 
   const handleSubmit = async () => {
     if (submitting || soloLectura) return;
+
+    if (pataVieja) {
+      return setError(
+        'Esta transferencia está guardada en dos movimientos, como se hacía antes. Para cambiarla, eliminá los dos y cargala de nuevo.'
+      );
+    }
 
     if (parsedAmount === null || parsedAmount <= 0) {
       return setError('Ingresá un monto mayor a cero.');

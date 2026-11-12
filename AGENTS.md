@@ -47,15 +47,40 @@ Reglas:
 1. **`CATEGORIA` es el grupo y `SUBCATEGORIA` la categoría.** Sin subcategoría,
    la categoría se llama `General` dentro de ese grupo (`Delivery + Takeaway ›
    General`). Así está cargado en la base.
-2. **La pata entrante de una transferencia va con monto negativo.** Tanto
-   `wallet_expected_balance` como `hydrate()` restan el monto de toda
-   transferencia, así que el negativo es lo que hace subir el saldo del destino.
-   No "corregirlo" a positivo.
-3. **El enlace entre las dos patas va en un solo sentido** (la entrante apunta a
-   la saliente): la FK `related_transaction_id` no es diferible y las filas se
-   insertan en bloques.
-4. Después de tocar el módulo, correr `npm run check:import`. Cada caso de ese
+2. **Una transferencia es UNA fila** (DB/051, pedido del usuario 2026-11-12).
+   El par salida/entrada de la planilla se escribe como una sola fila en la
+   billetera de origen, monto positivo, con `destination_wallet_id`. Si las dos
+   puntas son de monedas distintas, quedan como pases sueltos para revisar. Ver
+   "Transferencias" más abajo.
+3. Después de tocar el módulo, correr `npm run check:import`. Cada caso de ese
    archivo corresponde a un dato malo que llegó a la base, no a una hipótesis.
+
+## Transferencias
+
+Una transferencia es **una fila**: vive en la billetera de origen (`wallet_id`),
+monto positivo, y `destination_wallet_id` dice a cuál fue. El origen resta
+(como toda transferencia) y el destino suma. Lo calculan igual
+`wallet_expected_balance` y `withBalances()`; `check:saldos` y
+`check:billeteras` lo prueban.
+
+Antes de DB/051 eran dos filas: la entrante con monto NEGATIVO en la billetera
+de destino, ligada por `related_transaction_id`. Los saldos daban bien, pero la
+lista mostraba el origen en positivo y el destino en negativo — se leía al
+revés. DB/052 fusiona esos pares (aplicado el 2026-11-12: 23 pares). Se puede
+volver a correr: sólo toma los pares que queden sin destino, por ejemplo los
+que cargue una versión vieja de la app que siga abierta en algún navegador.
+Para ver si queda alguno: `select count(*) from transactions where
+type='transfer' and destination_wallet_id is null and deleted_at is null`. Si
+queda alguna pata vieja, la cuenta la sigue tomando bien, `montoParaMostrar()`
+la muestra con el signo correcto y el formulario no deja editarla sola.
+
+- `destination_wallet_id` lo valida un trigger `SECURITY DEFINER`: mismo
+  espacio, misma moneda, billetera que no agrupa. Es definer porque el
+  colaborador no lee `wallets`; sin eso no podría transferir.
+- Una transferencia de una billetera a sí misma NO está prohibida: no mueve
+  plata, y `borrar_billetera` la produce al reemplazar una punta por la otra.
+- Toda función que busque los movimientos de una billetera (borrar, clonar,
+  contar uso, saldo) tiene que mirar `wallet_id` **y** `destination_wallet_id`.
 
 ## Huella y deduplicación
 

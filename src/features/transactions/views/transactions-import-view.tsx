@@ -620,7 +620,9 @@ export function TransactionsImportView() {
       const monedaDe = (m: Movimiento, cuentaId: string | undefined) =>
         m.moneda ?? cuentas.find((c) => c.id === cuentaId)?.currency_id.toUpperCase() ?? 'ARS';
 
-      // 3a. Transferencias emparejadas: un par de filas ligadas entre sí.
+      // 3a. Transferencias emparejadas: UNA fila por par (DB/051). Vive en la
+      // billetera de origen, que resta, y dice a cuál fue, que suma. Las dos
+      // filas de la planilla —la salida y la entrada— son el mismo hecho.
       for (const par of pares) {
         const salida = idBilletera.get(claveBilletera(par.salida));
         const entrada = idBilletera.get(claveBilletera(par.entrada));
@@ -628,43 +630,32 @@ export function TransactionsImportView() {
           salteadasSinDestino += 2;
           continue;
         }
-        const idSalida = crypto.randomUUID();
         const moneda = monedaDe(par.salida, salida);
-        const detalle = par.salida.detalle || 'Transferencia';
+        // Entre monedas distintas no hay un solo monto: la base lo rechaza, y
+        // rechazaría la importación entera. Las dos filas siguen como pases
+        // sueltos, marcados para revisar, igual que los que no tienen pareja.
+        if (moneda !== monedaDe(par.entrada, entrada)) {
+          esHuerfano.add(par.salida);
+          esHuerfano.add(par.entrada);
+          huerfanos.push(par.salida, par.entrada);
+          continue;
+        }
 
-        filas.push({
-          ...base,
-          id: idSalida,
-          type: 'transfer',
-          amount: par.salida.monto,
-          currency_code: moneda,
-          wallet_id: salida,
-          category_id: null,
-          description: detalle,
-          date: par.salida.fecha,
-          invoiced_at: null,
-          status: 'draft',
-          // El enlace va en un solo sentido, igual que en `addTransaction`: la
-          // FK no es diferible, así que dos filas que se apuntan entre sí sólo
-          // entran si comparten statement, y acá van en bloques de 500.
-          related_transaction_id: null,
-        });
-        // La pata entrante va con monto negativo: así el saldo de la billetera
-        // destino sube, porque tanto `wallet_expected_balance` como `hydrate()`
-        // restan el monto de toda transferencia.
         filas.push({
           ...base,
           id: crypto.randomUUID(),
           type: 'transfer',
-          amount: -par.entrada.monto,
+          amount: par.salida.monto,
           currency_code: moneda,
-          wallet_id: entrada,
+          wallet_id: salida,
+          destination_wallet_id: entrada,
           category_id: null,
-          description: `Transferencia entrante: ${detalle}`,
-          date: par.entrada.fecha,
+          description: par.salida.detalle || 'Transferencia',
+          // La fecha de la salida: cuando la entrada se acreditó un día después,
+          // el destino suma desde el día en que salió.
+          date: par.salida.fecha,
           invoiced_at: null,
           status: 'draft',
-          related_transaction_id: idSalida,
         });
       }
 

@@ -165,12 +165,74 @@ try {
   ok('la que agrupaba quedó borrada',
     (await valor('select deleted_at is not null from public.wallets where id=$1', [agrupadora])) === true);
 
+  console.log('\n--- transferencias de una fila (DB/051) ---\n');
+  await c.query('reset role');
+  const origen = await billetera('zz Origen', { saldo: 1000 });
+  const destino = await billetera('zz Destino');
+  const otroDestino = await billetera('zz Otro destino');
+  const grupo = await billetera('zz Grupo');
+  await billetera('zz Hija del grupo', { padre: grupo });
+
+  const TRANSFERIR = `insert into public.transactions
+      (user_id, workspace_id, wallet_id, destination_wallet_id, type, amount, currency_code, description, date)
+    values ($1,$2,$3,$4,$5,$6,$7,'prueba', now() - interval '1 minute') returning id`;
+  const transferencia = (de, a, monto, opciones = {}) =>
+    [opciones.autor ?? DUENIO, WS, de, a, opciones.tipo ?? 'transfer', monto, opciones.moneda ?? 'ARS'];
+
+  const t1 = (await uno(TRANSFERIR, transferencia(origen, destino, 300))).id;
+  const saldoDe = async (w) => Number(await valor('select public.wallet_expected_balance($1)', [w]));
+
+  await ser(DUENIO);
+  ok('el origen resta', (await saldoDe(origen)) === 700, String(await saldoDe(origen)));
+  ok('el destino suma', (await saldoDe(destino)) === 300, String(await saldoDe(destino)));
+  ok('una billetera que sólo recibe transferencias está en uso',
+    (await valor('select public.uso_de_billetera($1)', [destino])).movimientos === 1);
+
+  await c.query('reset role');
+  await negado('no transfiere a una billetera de otro espacio',
+    TRANSFERIR, transferencia(origen, ajena, 10), /no existe en este espacio/);
+  await negado('no transfiere entre monedas distintas',
+    TRANSFERIR, transferencia(origen, enDolares, 10), /monedas distintas/);
+  await negado('no transfiere a una billetera que agrupa subcuentas',
+    TRANSFERIR, transferencia(origen, grupo, 10), /agrupa subcuentas/);
+  await negado('un gasto no lleva destino',
+    TRANSFERIR, transferencia(origen, destino, 10, { tipo: 'expense' }), /destino_solo_en_transferencias/);
+
+  await ser(DUENIO);
+  await c.query('select public.borrar_billetera($1, $2)', [destino, otroDestino]);
+  await c.query('reset role');
+  ok('al reemplazar la de destino, lo que recibía pasa a la que la reemplaza',
+    (await valor('select destination_wallet_id from public.transactions where id=$1', [t1])) === otroDestino);
+
+  // Reemplazar el origen por la otra punta deja una transferencia de una
+  // billetera a sí misma: no tiene que fallar ni mover plata.
+  await ser(DUENIO);
+  await c.query('select public.borrar_billetera($1, $2)', [origen, otroDestino]);
+  ok('reemplazar el origen por el destino no falla y no pierde plata (1000 en total)',
+    (await saldoDe(otroDestino)) === 1000, String(await saldoDe(otroDestino)));
+
   console.log('\n--- la encargada no administra billeteras ---\n');
+  await c.query('reset role');
   await c.query(`insert into public.workspace_members (workspace_id, user_id, role) values ($1,$2,'collaborator')
                  on conflict (workspace_id, user_id) do update set role='collaborator'`, [WS, COLAB]);
   await ser(COLAB);
   await negado('no puede ver en qué está usada', 'select public.uso_de_billetera($1)', [nueva], /acceso/);
   await negado('no puede borrar una billetera', 'select public.borrar_billetera($1, $2)', [nueva, hija1], /acceso/);
+
+  // No lee `wallets`, pero transferir sí puede: la guardia del destino corre
+  // con permisos propios. Sin eso, para ella el destino "no existiría".
+  {
+    const punto = `p${sp++}`;
+    await c.query(`savepoint ${punto}`);
+    try {
+      await c.query(TRANSFERIR, transferencia(hija1, hija2, 5, { autor: COLAB }));
+      await c.query(`release savepoint ${punto}`);
+      ok('la encargada puede transferir entre cajas', true);
+    } catch (e) {
+      await c.query(`rollback to savepoint ${punto}`);
+      ok('la encargada puede transferir entre cajas', false, e.message);
+    }
+  }
 } finally {
   await c.query('rollback').catch(() => {});
   await c.end();

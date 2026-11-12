@@ -1,5 +1,5 @@
 # Database Schema (Auto-generated)
-> Generated: 2026-10-06T19:29:03.615Z
+> Generated: 2026-11-12T17:52:18.578Z
 > Source: Supabase PostgreSQL (read-only introspection)
 > ⚠️ This file is auto-generated. Do NOT edit manually.
 
@@ -196,6 +196,7 @@
 | settles_at | timestamptz | ✓ |  |  |
 | purge_id | uuid | ✓ |  | FK → purges.id |
 | reference | text | ✓ |  |  |
+| destination_wallet_id | uuid | ✓ |  | FK → wallets.id |
 
 ### `users`
 
