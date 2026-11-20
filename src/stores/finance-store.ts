@@ -998,6 +998,19 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
         ),
       ],
     }));
+
+    // El esperado lo calculó la base con TODO lo cargado hasta este momento; el
+    // saldo de la lista, con lo que este navegador trajo al abrir la app. Si
+    // otro socio cargó algo en el medio, el arqueo decía "Cuadra" y la fila
+    // seguía mostrando otro número con "Arqueado hoy" abajo (2026-11-20: un
+    // gasto de $513.975 en Bancos cargado desde otra sesión dos minutos antes).
+    // Si no coinciden, esta pantalla está vieja: se recarga ANTES de mostrar el
+    // resultado, así no hay un ajuste asentado mientras la recarga está en
+    // vuelo y que ella después pise.
+    const enPantalla = get().accounts.find((a) => a.id === walletId)?.balance;
+    if (enPantalla === undefined || Math.abs(enPantalla - saved.expected_amount) >= 0.01) {
+      await get().hydrate();
+    }
     return saved;
   },
 
