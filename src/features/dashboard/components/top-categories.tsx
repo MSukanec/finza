@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { useMemo } from 'react';
 import { useFinanceStore } from '@/stores/finance-store';
 import { EXCHANGE_RATES } from '@/lib/mock-data';
-import { formatMoney } from '@/lib/money';
+import { formatMoney, afectaResultado } from '@/lib/money';
 import { parseLocalDate } from '@/lib/utils';
 import { PieChart } from 'lucide-react';
 import { Panel } from '@/components/ui/panel';
@@ -34,7 +34,8 @@ export function TopCategories() {
     let total = 0;
 
     for (const t of transactions) {
-      if (t.type !== 'expense') continue;
+      // Un ajuste por arqueo no es un gasto: no entra en "en qué se fue".
+      if (t.type !== 'expense' || !afectaResultado(t)) continue;
       if (parseLocalDate(t.date) < start) continue;
       const cat = categories.find((c) => c.id === t.category_id);
       const name = cat?.name ?? 'Sin categoría';

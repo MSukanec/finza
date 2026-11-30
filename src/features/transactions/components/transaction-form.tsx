@@ -19,7 +19,8 @@ import { useAutoFoco } from '@/components/ui/autofocus';
 import { Textarea } from '@/components/ui/textarea';
 import { Field } from '@/components/ui/field';
 import { Picker } from '@/components/ui/picker';
-import { parseAmount, ofreceFechaDePago } from '@/lib/money';
+import { parseAmount, ofreceFechaDePago, esAjusteDeArqueo } from '@/lib/money';
+import { diaDe } from '@/lib/dias';
 import { AlertTriangle, Trash2 } from 'lucide-react';
 import { AttachmentsField } from './attachments-field';
 import { puedeCambiar } from '@/lib/autoria';
@@ -77,7 +78,9 @@ export function TransactionForm() {
   const previewRole = useFinanceStore((s) => s.previewRole);
   const people = useFinanceStore((s) => s.people);
   const currentRole = useFinanceStore((s) => s.currentRole);
-  const soloLectura = isEdit && !!editing && !puedeCambiar(editing, appUserId, previewRole ?? currentRole);
+  // Un ajuste por arqueo se abre para mirarlo, no para editarlo (DB/054).
+  const esAjuste = isEdit && !!editing && esAjusteDeArqueo(editing);
+  const soloLectura = isEdit && !!editing && (esAjuste || !puedeCambiar(editing, appUserId, previewRole ?? currentRole));
   const autor = editing?.user_id ? people[editing.user_id] : undefined;
 
   /**
@@ -137,13 +140,16 @@ export function TransactionForm() {
       setType(editing.type);
       setAmount(String(editing.amount ?? ''));
       setDescription(editing.description || '');
-      setDate(editing.date ? editing.date.split('T')[0] : today());
+      // El día en la zona del negocio, no el de UTC: un movimiento guardado
+      // después de las 21:00 (un ajuste por arqueo lleva la hora del conteo)
+      // se abría con el día siguiente, y guardarlo lo corría un día.
+      setDate(editing.date ? diaDe(editing.date) : today());
       setAccountId(editing.account_id || '');
       setDestinationAccountId(editing.destination_account_id || '');
       setPeriodMonth(editing.period_month || '');
       setCategoryId(editing.category_id || '');
       setPartnerId(editing.partner_id || '');
-      setSettlesAt(editing.settles_at ? editing.settles_at.split('T')[0] : '');
+      setSettlesAt(editing.settles_at ? diaDe(editing.settles_at) : '');
       setReference(editing.reference || '');
       setGroupName(
         categories.find((c) => c.id === editing.category_id)?.group_name || ''
@@ -382,7 +388,9 @@ export function TransactionForm() {
           </ResponsiveModalTitle>
           {soloLectura && (
             <ResponsiveModalDescription>
-              Lo cargó {personName(autor)}. Sólo quien lo cargó puede cambiarlo.
+              {esAjuste
+                ? 'Ajuste por arqueo: mueve el saldo pero no cuenta en el resultado. No se edita ni se borra; si estaba mal, volvé a contar la billetera y ajustá de nuevo.'
+                : `Lo cargó ${personName(autor)}. Sólo quien lo cargó puede cambiarlo.`}
             </ResponsiveModalDescription>
           )}
         </ResponsiveModalHeader>

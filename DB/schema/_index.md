@@ -1,5 +1,5 @@
 # Database Schema (Auto-generated)
-> Generated: 2026-11-12T17:52:18.578Z
+> Generated: 2026-11-30T23:33:11.272Z
 > Source: Supabase PostgreSQL (read-only introspection)
 > ⚠️ This file is auto-generated. Do NOT edit manually.
 
@@ -14,19 +14,19 @@
 - **`category_groups`** (7 cols | FK: workspace_id → workspaces, user_id → users)
 - **`debts`** (10 cols | FK: workspace_id → workspaces, user_id → users, category_id → categories)
 - **`import_batches`** (12 cols | FK: workspace_id → workspaces, user_id → users)
-- **`import_rules`** (15 cols | FK: user_id → users, workspace_id → workspaces, category_id → categories, wallet_id → wallets)
+- **`import_rules`** (15 cols | FK: category_id → categories, workspace_id → workspaces, user_id → users, wallet_id → wallets)
 - **`partners`** (10 cols | FK: workspace_id → workspaces, user_id → users)
 - **`purges`** (8 cols | FK: user_id → users, workspace_id → workspaces)
 - **`transaction_attachments`** (10 cols | FK: transaction_id → transactions, user_id → users, workspace_id → workspaces)
-- **`transactions`** (27 cols | FK: destination_wallet_id → wallets, workspace_id → workspaces, wallet_id → wallets, partner_id → partners, related_transaction_id → transactions, category_id → categories, import_batch_id → import_batches, user_id → users, purge_id → purges)
+- **`transactions`** (28 cols | FK: wallet_id → wallets, user_id → users, workspace_id → workspaces, reconciliation_id → wallet_reconciliations, destination_wallet_id → wallets, partner_id → partners, related_transaction_id → transactions, category_id → categories, import_batch_id → import_batches, purge_id → purges)
 - **`users`** (9 cols | FK: last_workspace_id → workspaces)
-- **`wallet_reconciliations`** (14 cols | FK: adjustment_transaction_id → transactions, user_id → users, wallet_id → wallets, workspace_id → workspaces)
-- **`wallets`** (14 cols | FK: user_id → users, parent_id → wallets, workspace_id → workspaces)
-- **`workspace_invitations`** (7 cols | FK: invited_by → users, workspace_id → workspaces)
-- **`workspace_members`** (5 cols | FK: user_id → users, workspace_id → workspaces)
+- **`wallet_reconciliations`** (18 cols | FK: workspace_id → workspaces, user_id → users, adjustment_transaction_id → transactions, resolved_by → users, wallet_id → wallets)
+- **`wallets`** (15 cols | FK: parent_id → wallets, workspace_id → workspaces, user_id → users)
+- **`workspace_invitations`** (7 cols | FK: workspace_id → workspaces, invited_by → users)
+- **`workspace_members`** (5 cols | FK: workspace_id → workspaces, user_id → users)
 - **`workspaces`** (7 cols | FK: user_id → users)
 
-### Functions (48)
+### Functions (51)
 
 - `activity_authors(ws uuid)` → TABLE(id uuid, full_name text, email text, avatar_url text, es_miembro boolean) 🔐 *(public/functions_1.md)*
 - `admin_list_users()` → TABLE(id uuid, email text, full_name text, avatar_url text, is_admin boolean, created_at timestamp with time zone, last_sign_in timestamp with time zone, espacios integer, invitado boolean) 🔐 *(public/functions_1.md)*
@@ -37,17 +37,19 @@
 - `borrar_categoria(cat uuid, reemplazo uuid DEFAULT NULL::uuid)` → jsonb 🔐 *(public/functions_1.md)*
 - `borrar_grupo(grupo uuid, reemplazo uuid DEFAULT NULL::uuid)` → jsonb 🔐 *(public/functions_1.md)*
 - `can_see_all(ws uuid)` → boolean 🔐 *(public/functions_1.md)*
+- `check_ajuste_de_arqueo()` → trigger *(public/functions_1.md)*
 - `check_destino_de_transferencia()` → trigger 🔐 *(public/functions_1.md)*
 - `check_wallet_depth()` → trigger *(public/functions_1.md)*
 - `check_wallet_is_leaf()` → trigger *(public/functions_1.md)*
-- `clone_workspace(source_ws uuid, new_name text)` → uuid *(public/functions_1.md)*
+- `clone_workspace(source_ws uuid, new_name text)` → uuid 🔐 *(public/functions_1.md)*
 - `completar_adjunto()` → trigger *(public/functions_1.md)*
 - `copiar_nombre_de_grupo()` → trigger *(public/functions_1.md)*
 - `current_user_id()` → uuid 🔐 *(public/functions_1.md)*
+- `dia_local(ts timestamp with time zone)` → date *(public/functions_1.md)*
 - `entity_label(tabla text)` → text *(public/functions_1.md)*
 - `espacio_del_archivo(ruta text)` → uuid *(public/functions_1.md)*
-- `espacio_del_canal(canal text)` → uuid *(public/functions_1.md)*
-- `handle_new_user()` → trigger 🔐 *(public/functions_1.md)*
+- `espacio_del_canal(canal text)` → uuid *(public/functions_2.md)*
+- `handle_new_user()` → trigger 🔐 *(public/functions_2.md)*
 - `handle_new_workspace()` → trigger 🔐 *(public/functions_2.md)*
 - `handle_updated_at()` → trigger 🔐 *(public/functions_2.md)*
 - `invite_to_workspace(ws uuid, invitee_email text, invitee_role text DEFAULT 'member'::text)` → text 🔐 *(public/functions_2.md)*
@@ -63,11 +65,12 @@
 - `propagar_nombre_de_grupo()` → trigger *(public/functions_2.md)*
 - `protect_is_admin()` → trigger *(public/functions_2.md)*
 - `reconciliation_summary(rec jsonb, op text)` → text 🔐 *(public/functions_2.md)*
-- `record_reconciliation(w uuid, counted numeric, at_time timestamp with time zone DEFAULT now(), note_text text DEFAULT NULL::text)` → wallet_reconciliations 🔐 *(public/functions_2.md)*
+- `record_reconciliation(w uuid, counted numeric, note_text text DEFAULT NULL::text)` → wallet_reconciliations 🔐 *(public/functions_2.md)*
 - `registrar_uso_reglas(ws uuid, ids uuid[])` → void 🔐 *(public/functions_2.md)*
-- `restaurar_purga(purga uuid)` → integer 🔐 *(public/functions_2.md)*
-- `set_transaction_fingerprint()` → trigger *(public/functions_2.md)*
-- `sync_user_profile()` → trigger 🔐 *(public/functions_2.md)*
+- `resolver_arqueo(arqueo uuid, resolucion text, motivo text DEFAULT NULL::text, diferencia_vista numeric DEFAULT NULL::numeric)` → wallet_reconciliations 🔐 *(public/functions_2.md)*
+- `restaurar_purga(purga uuid)` → integer 🔐 *(public/functions_3.md)*
+- `set_transaction_fingerprint()` → trigger *(public/functions_3.md)*
+- `sync_user_profile()` → trigger 🔐 *(public/functions_3.md)*
 - `transaction_fingerprint(p_wallet uuid, p_date timestamp with time zone, p_amount numeric, p_type text, p_description text)` → text *(public/functions_3.md)*
 - `transferir_categoria(origen uuid, destino uuid)` → integer 🔐 *(public/functions_3.md)*
 - `uso_de_billetera(billetera uuid)` → jsonb 🔐 *(public/functions_3.md)*

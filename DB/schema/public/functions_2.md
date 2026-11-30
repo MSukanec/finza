@@ -1,9 +1,74 @@
 # Database Schema (Auto-generated)
-> Generated: 2026-11-12T17:52:18.578Z
+> Generated: 2026-11-30T23:33:11.272Z
 > Source: Supabase PostgreSQL (read-only introspection)
 > ⚠️ This file is auto-generated. Do NOT edit manually.
 
-## [PUBLIC] Functions (chunk 2: handle_new_workspace — sync_user_profile)
+## [PUBLIC] Functions (chunk 2: espacio_del_canal — resolver_arqueo)
+
+### `espacio_del_canal(canal text)`
+
+- **Returns**: uuid
+- **Kind**: function | IMMUTABLE | SECURITY INVOKER
+
+<details><summary>Source</summary>
+
+```sql
+CREATE OR REPLACE FUNCTION public.espacio_del_canal(canal text)
+ RETURNS uuid
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+    SELECT CASE
+        WHEN canal ~ '^presencia:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+        THEN substring(canal from 11)::uuid
+    END
+$function$
+```
+</details>
+
+### `handle_new_user()` 🔐
+
+- **Returns**: trigger
+- **Kind**: function | VOLATILE | SECURITY DEFINER
+
+<details><summary>Source</summary>
+
+```sql
+CREATE OR REPLACE FUNCTION public.handle_new_user()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+DECLARE
+    v_user uuid;
+BEGIN
+    INSERT INTO public.users (auth_id, email, full_name, avatar_url)
+    VALUES (
+        NEW.id,
+        NEW.email,
+        NEW.raw_user_meta_data->>'full_name',
+        public.avatar_de_metadata(NEW.raw_user_meta_data)
+    )
+    RETURNING id INTO v_user;
+
+    -- Invitaciones pendientes dirigidas a este email
+    INSERT INTO public.workspace_members (workspace_id, user_id, role)
+    SELECT i.workspace_id, v_user, i.role
+      FROM public.workspace_invitations i
+     WHERE lower(i.email) = lower(NEW.email) AND i.accepted_at IS NULL
+    ON CONFLICT (workspace_id, user_id) DO NOTHING;
+
+    UPDATE public.workspace_invitations
+       SET accepted_at = now()
+     WHERE lower(email) = lower(NEW.email) AND accepted_at IS NULL;
+
+    RETURN NEW;
+END;
+$function$
+```
+</details>
 
 ### `handle_new_workspace()` 🔐
 
@@ -459,13 +524,13 @@ BEGIN
            t.wallet_id,
            w.name,
            t.category_id,
-           (t.settles_at::date - CURRENT_DATE)::int
+           (public.dia_local(t.settles_at) - public.dia_local(now()))::int
       FROM public.transactions t
       LEFT JOIN public.wallets w ON w.id = t.wallet_id
      WHERE t.workspace_id = ws
        AND t.deleted_at IS NULL
        AND t.settles_at IS NOT NULL
-       AND t.settles_at > now()
+       AND public.dia_local(t.settles_at) > public.dia_local(now())
      ORDER BY t.settles_at;
 END;
 $function$
@@ -534,12 +599,14 @@ AS $function$
 DECLARE
     v_wallet text;
     v_diff   numeric;
+    v_motivo text := NULLIF(btrim(rec->>'resolution_note'), '');
 BEGIN
     SELECT name INTO v_wallet FROM public.wallets WHERE id = (rec->>'wallet_id')::uuid;
+    v_wallet := COALESCE(v_wallet, 'una billetera');
     v_diff := (rec->>'counted_amount')::numeric - (rec->>'expected_amount')::numeric;
 
     IF op = 'INSERT' THEN
-        RETURN 'Arqueó ' || COALESCE(v_wallet, 'una billetera') || ': ' ||
+        RETURN 'Arqueó ' || v_wallet || ': ' ||
             CASE
                 WHEN abs(v_diff) < 0.01 THEN 'cuadra'
                 WHEN v_diff < 0 THEN 'faltan ' || to_char(abs(v_diff), 'FM999,999,999,990.00')
@@ -548,21 +615,29 @@ BEGIN
     END IF;
 
     IF rec->>'status' = 'resolved' THEN
-        RETURN 'Cerró la diferencia del arqueo de ' || COALESCE(v_wallet, 'una billetera') ||
-            CASE rec->>'resolution'
-                WHEN 'adjusted'  THEN ' asentando un ajuste'
-                WHEN 'explained' THEN ' dándola por explicada'
-                ELSE ''
-            END;
+        -- La diferencia que se cerró es contra el esperado RECALCULADO.
+        IF rec->>'resolved_expected_amount' IS NOT NULL THEN
+            v_diff := (rec->>'counted_amount')::numeric - (rec->>'resolved_expected_amount')::numeric;
+        END IF;
+        RETURN CASE rec->>'resolution'
+            WHEN 'adjusted'   THEN 'Ajustó el arqueo de ' || v_wallet || ' por '
+                                   || to_char(abs(v_diff), 'FM999,999,999,990.00')
+                                   || COALESCE(': «' || left(v_motivo, 80) || '»', '')
+            WHEN 'explained'  THEN 'Dejó constancia en el arqueo de ' || v_wallet
+                                   || COALESCE(': «' || left(v_motivo, 80) || '»', '')
+            WHEN 'corrected'  THEN 'Cerró el arqueo de ' || v_wallet || ': ya cuadra con los movimientos corregidos'
+            WHEN 'superseded' THEN 'El arqueo de ' || v_wallet || ' quedó reemplazado por un conteo nuevo'
+            ELSE 'Cerró la diferencia del arqueo de ' || v_wallet
+        END;
     END IF;
 
-    RETURN 'Editó el arqueo de ' || COALESCE(v_wallet, 'una billetera');
+    RETURN 'Editó el arqueo de ' || v_wallet;
 END;
 $function$
 ```
 </details>
 
-### `record_reconciliation(w uuid, counted numeric, at_time timestamp with time zone DEFAULT now(), note_text text DEFAULT NULL::text)` 🔐
+### `record_reconciliation(w uuid, counted numeric, note_text text DEFAULT NULL::text)` 🔐
 
 - **Returns**: wallet_reconciliations
 - **Kind**: function | VOLATILE | SECURITY DEFINER
@@ -570,45 +645,62 @@ $function$
 <details><summary>Source</summary>
 
 ```sql
-CREATE OR REPLACE FUNCTION public.record_reconciliation(w uuid, counted numeric, at_time timestamp with time zone DEFAULT now(), note_text text DEFAULT NULL::text)
+CREATE OR REPLACE FUNCTION public.record_reconciliation(w uuid, counted numeric, note_text text DEFAULT NULL::text)
  RETURNS wallet_reconciliations
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'public', 'pg_temp'
 AS $function$
 DECLARE
-    v_ws       uuid;
+    v_w        public.wallets%ROWTYPE;
     v_me       uuid := public.current_user_id();
+    v_nota     text := NULLIF(btrim(note_text), '');
     v_expected numeric;
     v_row      public.wallet_reconciliations;
 BEGIN
-    SELECT workspace_id INTO v_ws FROM public.wallets WHERE id = w AND deleted_at IS NULL;
-    IF v_ws IS NULL THEN RAISE EXCEPTION 'La billetera no existe'; END IF;
-    IF NOT public.is_workspace_member(v_ws) THEN
-        RAISE EXCEPTION 'No sos miembro de este espacio';
+    SELECT * INTO v_w FROM public.wallets WHERE id = w AND deleted_at IS NULL;
+    -- `can_see_all` y no `is_workspace_member`: el colaborador no ve saldos, y
+    -- el resultado de un arqueo es justamente el saldo.
+    IF NOT FOUND OR NOT public.can_see_all(v_w.workspace_id) THEN
+        RAISE EXCEPTION 'La billetera no existe o no tenés acceso para arquearla';
     END IF;
-    IF v_me IS NULL THEN RAISE EXCEPTION 'No hay sesión activa'; END IF;
+    IF v_me IS NULL THEN
+        RAISE EXCEPTION 'No hay sesión activa';
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.wallets h WHERE h.parent_id = w AND h.deleted_at IS NULL) THEN
+        RAISE EXCEPTION 'La billetera "%" agrupa subcuentas: se arquea cada caja por separado', v_w.name;
+    END IF;
+    -- Un numeric acepta 'NaN' e 'Infinity'. Negativo sí vale: una cuenta en
+    -- descubierto o una cuenta corriente pueden estar en rojo de verdad.
+    IF counted IS NULL OR counted = 'NaN'::numeric OR abs(counted) >= 1e15 THEN
+        RAISE EXCEPTION 'El monto contado no es válido';
+    END IF;
+    IF length(v_nota) > 1000 THEN
+        RAISE EXCEPTION 'La nota es demasiado larga (máximo 1000 caracteres)';
+    END IF;
 
-    -- Lo que había sin resolver de esta billetera queda cerrado: el conteo
-    -- nuevo lo reemplaza. Se hace ANTES de insertar para que nunca convivan dos
-    -- pendientes de la misma caja.
+    -- Dos personas arqueando la misma caja a la vez: la segunda espera a que
+    -- termine la primera, y su conteo reemplaza al de ella.
+    PERFORM pg_advisory_xact_lock(hashtextextended('arqueo:' || w::text, 0));
+
+    -- El conteo nuevo reemplaza al que hubiera abierto (DB/040).
     UPDATE public.wallet_reconciliations
        SET status = 'resolved',
-           resolution = 'superseded'
+           resolution = 'superseded',
+           resolved_by = v_me,
+           resolved_at = now()
      WHERE wallet_id = w
        AND status = 'pending'
        AND deleted_at IS NULL;
 
-    v_expected := public.wallet_expected_balance(w, at_time);
+    v_expected := public.wallet_expected_balance(w, now());
 
     INSERT INTO public.wallet_reconciliations
         (workspace_id, wallet_id, user_id, counted_at, counted_amount, expected_amount, status, note)
     VALUES (
-        v_ws, w, v_me, at_time, counted, v_expected,
-        -- Se compara con tolerancia de un centavo: numeric no tiene el problema
-        -- del punto flotante, pero un redondeo de conversión sí puede colarse.
-        CASE WHEN abs(counted - v_expected) < 0.01 THEN 'matched' ELSE 'pending' END,
-        note_text
+        v_w.workspace_id, w, v_me, now(), round(counted, 2), v_expected,
+        CASE WHEN abs(round(counted, 2) - v_expected) < 0.01 THEN 'matched' ELSE 'pending' END,
+        v_nota
     )
     RETURNING * INTO v_row;
 
@@ -645,97 +737,143 @@ $function$
 ```
 </details>
 
-### `restaurar_purga(purga uuid)` 🔐
+### `resolver_arqueo(arqueo uuid, resolucion text, motivo text DEFAULT NULL::text, diferencia_vista numeric DEFAULT NULL::numeric)` 🔐
 
-- **Returns**: integer
+- **Returns**: wallet_reconciliations
 - **Kind**: function | VOLATILE | SECURITY DEFINER
 
 <details><summary>Source</summary>
 
 ```sql
-CREATE OR REPLACE FUNCTION public.restaurar_purga(purga uuid)
- RETURNS integer
+CREATE OR REPLACE FUNCTION public.resolver_arqueo(arqueo uuid, resolucion text, motivo text DEFAULT NULL::text, diferencia_vista numeric DEFAULT NULL::numeric)
+ RETURNS wallet_reconciliations
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'public', 'pg_temp'
 AS $function$
 DECLARE
-    v_ws    uuid;
-    v_hecho timestamptz;
-    v_filas integer;
+    r        public.wallet_reconciliations%ROWTYPE;
+    v_w      public.wallets%ROWTYPE;
+    v_me     uuid := public.current_user_id();
+    v_motivo text := NULLIF(btrim(motivo), '');
+    v_esp    numeric;
+    v_dif    numeric;
+    v_tipo   text;
+    v_nombre text;
+    v_grupo  uuid;
+    v_cat    uuid;
+    v_tx     uuid;
 BEGIN
-    SELECT workspace_id, restored_at INTO v_ws, v_hecho FROM public.purges WHERE id = purga;
-
-    IF v_ws IS NULL OR NOT public.is_workspace_owner(v_ws) THEN
-        RAISE EXCEPTION 'El vaciado no existe, o solo el administrador puede deshacerlo';
+    SELECT * INTO r FROM public.wallet_reconciliations WHERE id = arqueo AND deleted_at IS NULL;
+    IF NOT FOUND OR NOT public.can_see_all(r.workspace_id) THEN
+        RAISE EXCEPTION 'El arqueo no existe o no tenés acceso';
     END IF;
-    IF v_hecho IS NOT NULL THEN
-        RAISE EXCEPTION 'Ese vaciado ya se restauró el %', v_hecho::date;
+    IF v_me IS NULL THEN
+        RAISE EXCEPTION 'No hay sesión activa';
+    END IF;
+    IF resolucion IS NULL OR resolucion NOT IN ('corrected', 'explained', 'adjusted') THEN
+        RAISE EXCEPTION 'Forma de resolver desconocida: %', resolucion;
+    END IF;
+    IF length(v_motivo) > 1000 THEN
+        RAISE EXCEPTION 'El motivo es demasiado largo (máximo 1000 caracteres)';
     END IF;
 
-    PERFORM set_config('app.silenciar_historial', 'on', true);
+    -- El mismo candado que al contar, y después la fila: dos socios que tocan
+    -- a la vez no asientan dos ajustes, y nadie cuenta esa caja en el medio.
+    PERFORM pg_advisory_xact_lock(hashtextextended('arqueo:' || r.wallet_id::text, 0));
+    SELECT * INTO r FROM public.wallet_reconciliations WHERE id = arqueo FOR UPDATE;
 
-    UPDATE public.transactions
-       SET deleted_at = NULL
-     WHERE purge_id = purga AND deleted_at IS NOT NULL;
-    GET DIAGNOSTICS v_filas = ROW_COUNT;
+    IF r.status <> 'pending' THEN
+        RAISE EXCEPTION '%', CASE
+            WHEN r.resolution = 'superseded' THEN 'Este arqueo ya no está abierto: lo reemplazó un conteo más nuevo'
+            WHEN r.status = 'matched'        THEN 'Este arqueo cuadró: no hay nada que resolver'
+            ELSE 'Este arqueo ya se resolvió'
+        END;
+    END IF;
 
-    UPDATE public.wallets w
-       SET initial_balance = (b.valor->>'initial_balance')::numeric
-      FROM (SELECT jsonb_array_elements(balances) AS valor FROM public.purges WHERE id = purga) b
-     WHERE w.id = (b.valor->>'wallet_id')::uuid;
+    SELECT * INTO v_w FROM public.wallets WHERE id = r.wallet_id AND deleted_at IS NULL;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'La billetera de este arqueo ya no existe';
+    END IF;
 
-    UPDATE public.purges SET restored_at = now() WHERE id = purga;
+    v_esp := public.wallet_expected_balance(r.wallet_id, r.counted_at);
+    v_dif := r.counted_amount - v_esp;
 
-    RETURN v_filas;
-END;
-$function$
-```
-</details>
+    -- Lo que la persona vio es lo que se asienta.
+    IF diferencia_vista IS NOT NULL AND abs(v_dif - diferencia_vista) >= 0.01 THEN
+        RAISE EXCEPTION 'La diferencia cambió mientras lo mirabas: ahora %. Revisala antes de cerrar',
+            CASE WHEN abs(v_dif) < 0.01 THEN 'cuadra'
+                 ELSE CASE WHEN v_dif > 0 THEN 'sobran $' ELSE 'faltan $' END
+                      || translate(to_char(abs(v_dif), 'FM999,999,999,990.00'), ',.', '.,')
+            END;
+    END IF;
 
-### `set_transaction_fingerprint()`
+    IF resolucion = 'corrected' THEN
+        IF abs(v_dif) >= 0.01 THEN
+            -- En formato argentino: este mensaje lo lee la persona en pantalla.
+            RAISE EXCEPTION 'Todavía no cuadra: % $%',
+                CASE WHEN v_dif > 0 THEN 'sobran' ELSE 'faltan' END,
+                translate(to_char(abs(v_dif), 'FM999,999,999,990.00'), ',.', '.,');
+        END IF;
+    ELSE
+        IF abs(v_dif) < 0.01 THEN
+            RAISE EXCEPTION 'Ya cuadra: con los movimientos de hoy no queda diferencia';
+        END IF;
+        IF v_motivo IS NULL THEN
+            RAISE EXCEPTION 'Escribí el motivo: queda registrado junto al arqueo';
+        END IF;
+    END IF;
 
-- **Returns**: trigger
-- **Kind**: function | VOLATILE | SECURITY INVOKER
+    IF resolucion = 'adjusted' THEN
+        v_tipo   := CASE WHEN v_dif > 0 THEN 'income' ELSE 'expense' END;
+        v_nombre := CASE WHEN v_dif > 0 THEN 'Sobrante de arqueo' ELSE 'Faltante de arqueo' END;
 
-<details><summary>Source</summary>
+        -- La categoría sólo dice qué es. Lo que lo saca del resultado es
+        -- `reconciliation_id`, no el nombre: un nombre se cambia.
+        SELECT id INTO v_grupo FROM public.category_groups
+         WHERE workspace_id = r.workspace_id AND lower(name) = 'ajustes' AND deleted_at IS NULL
+         ORDER BY created_at LIMIT 1;
+        IF v_grupo IS NULL THEN
+            INSERT INTO public.category_groups (user_id, workspace_id, name, is_system)
+            VALUES (v_me, r.workspace_id, 'Ajustes', false)
+            RETURNING id INTO v_grupo;
+        END IF;
 
-```sql
-CREATE OR REPLACE FUNCTION public.set_transaction_fingerprint()
- RETURNS trigger
- LANGUAGE plpgsql
-AS $function$
-BEGIN
-    NEW.fingerprint := public.transaction_fingerprint(
-        NEW.wallet_id, NEW.date, NEW.amount, NEW.type::text, NEW.description
-    );
-    RETURN NEW;
-END;
-$function$
-```
-</details>
+        SELECT id INTO v_cat FROM public.categories
+         WHERE workspace_id = r.workspace_id AND group_id = v_grupo
+           AND type = v_tipo::public.category_type
+           AND lower(name) = lower(v_nombre) AND deleted_at IS NULL
+         ORDER BY created_at LIMIT 1;
+        IF v_cat IS NULL THEN
+            INSERT INTO public.categories (user_id, workspace_id, group_id, group_name, name, type, is_recurring)
+            VALUES (v_me, r.workspace_id, v_grupo, 'Ajustes', v_nombre, v_tipo::public.category_type, false)
+            RETURNING id INTO v_cat;
+        END IF;
 
-### `sync_user_profile()` 🔐
+        -- Con la fecha del conteo: el faltante o sobrante existía ese día.
+        INSERT INTO public.transactions
+            (user_id, workspace_id, wallet_id, category_id, type, amount, currency_code,
+             description, date, status, is_checkpoint, reconciliation_id)
+        VALUES
+            (v_me, r.workspace_id, r.wallet_id, v_cat, v_tipo::public.transaction_type, abs(v_dif),
+             upper(v_w.currency_code),
+             'Ajuste por arqueo del ' || to_char(public.dia_local(r.counted_at), 'DD/MM/YYYY'),
+             r.counted_at, 'reviewed', false, r.id)
+        RETURNING id INTO v_tx;
+    END IF;
 
-- **Returns**: trigger
-- **Kind**: function | VOLATILE | SECURITY DEFINER
+    UPDATE public.wallet_reconciliations
+       SET status = 'resolved',
+           resolution = resolucion,
+           adjustment_transaction_id = v_tx,
+           resolution_note = v_motivo,
+           resolved_expected_amount = v_esp,
+           resolved_by = v_me,
+           resolved_at = now()
+     WHERE id = r.id
+    RETURNING * INTO r;
 
-<details><summary>Source</summary>
-
-```sql
-CREATE OR REPLACE FUNCTION public.sync_user_profile()
- RETURNS trigger
- LANGUAGE plpgsql
- SECURITY DEFINER
- SET search_path TO 'public', 'pg_temp'
-AS $function$
-BEGIN
-    UPDATE public.users u
-       SET avatar_url = COALESCE(public.avatar_de_metadata(NEW.raw_user_meta_data), u.avatar_url),
-           full_name  = COALESCE(NULLIF(NEW.raw_user_meta_data->>'full_name', ''), u.full_name),
-           email      = COALESCE(NEW.email, u.email)
-     WHERE u.auth_id = NEW.id;
-    RETURN NEW;
+    RETURN r;
 END;
 $function$
 ```

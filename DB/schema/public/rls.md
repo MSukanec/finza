@@ -1,9 +1,9 @@
 # Database Schema (Auto-generated)
-> Generated: 2026-11-12T17:52:18.578Z
+> Generated: 2026-11-30T23:33:11.272Z
 > Source: Supabase PostgreSQL (read-only introspection)
 > ⚠️ This file is auto-generated. Do NOT edit manually.
 
-## [PUBLIC] RLS Policies (53)
+## [PUBLIC] RLS Policies (51)
 
 ### `activity_log` (1 policies)
 
@@ -416,29 +416,7 @@ can_see_all(workspace_id)
 (auth_id = auth.uid())
 ```
 
-### `wallet_reconciliations` (3 policies)
-
-#### reconciliations_insert
-
-- **Command**: INSERT | **Permissive**: PERMISSIVE
-- **Roles**: {authenticated}
-- **WITH CHECK**:
-```sql
-(is_workspace_member(workspace_id) AND (user_id = current_user_id()))
-```
-
-#### reconciliations_update
-
-- **Command**: UPDATE | **Permissive**: PERMISSIVE
-- **Roles**: {authenticated}
-- **USING**:
-```sql
-is_workspace_member(workspace_id)
-```
-- **WITH CHECK**:
-```sql
-is_workspace_member(workspace_id)
-```
+### `wallet_reconciliations` (1 policies)
 
 #### wallet_reconciliations_select
 

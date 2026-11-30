@@ -3,7 +3,10 @@ import { supabase } from '@/lib/supabase/client';
 import type { Account, Category, Transaction, Budget, Currency, Debt, Workspace, WorkspaceRole, WorkspaceMember, Person, ActivityEntry, Purge, Reconciliation, Partner, PartnerPosition, RegisteredUser, TransactionAttachment } from '@/lib/types';
 import { CURRENCIES, EXCHANGE_RATES } from '@/lib/mock-data';
 import { toast } from '@/stores/toast-store';
-import { signoEnCaja } from '@/lib/money';
+import { withBalances, saldoAlDia } from '@/lib/saldos';
+import { diaDe } from '@/lib/dias';
+import { esAjusteDeArqueo } from '@/lib/money';
+import { AJUSTE_NO_SE_EDITA } from '@/lib/arqueo';
 import { optimizarLogo } from '@/lib/optimizar-imagen';
 import { validarAdjunto, rutaDeAdjunto, tipoDeAdjunto } from '@/lib/adjuntos';
 import { puedeCambiar, SOLO_QUIEN_LO_CARGO } from '@/lib/autoria';
@@ -15,132 +18,54 @@ import { elegirEspacio } from '@/lib/espacios';
 const nowIso = () => new Date().toISOString();
 
 /**
- * Devuelve (creándola si hace falta) la categoría donde se asientan los ajustes
- * por arqueo. Vive en su propio grupo para que un ajuste nunca se confunda con
- * un gasto o un ingreso real del negocio.
+ * El saldo de cada billetera, derivado de los movimientos. Vive en lib/saldos
+ * para que el arqueo lo use sin cargar el store; se reexporta porque lo usan
+ * los chequeos.
  */
-async function ensureAdjustmentCategory(
-  workspaceId: string,
-  userId: string,
-  type: 'income' | 'expense'
-): Promise<string> {
-  const GROUP = 'Ajustes';
-  const name = type === 'income' ? 'Sobrante de arqueo' : 'Faltante de arqueo';
-
-  let { data: group } = await supabase
-    .from('category_groups')
-    .select('id')
-    .eq('workspace_id', workspaceId)
-    .eq('name', GROUP)
-    .is('deleted_at', null)
-    .maybeSingle();
-
-  if (!group) {
-    const { data, error } = await supabase
-      .from('category_groups')
-      .insert({ user_id: userId, workspace_id: workspaceId, name: GROUP, is_system: false })
-      .select('id')
-      .single();
-    if (error) throw error;
-    group = data;
-  }
-
-  const { data: existing } = await supabase
-    .from('categories')
-    .select('id')
-    .eq('workspace_id', workspaceId)
-    .eq('group_id', group!.id)
-    .eq('name', name)
-    .is('deleted_at', null)
-    .maybeSingle();
-  if (existing) return existing.id;
-
-  const { data: created, error } = await supabase
-    .from('categories')
-    .insert({
-      user_id: userId,
-      workspace_id: workspaceId,
-      group_id: group!.id,
-      group_name: GROUP,
-      name,
-      type,
-      is_recurring: false,
-    })
-    .select('id')
-    .single();
-  if (error) throw error;
-  return created.id;
-}
-
+export { withBalances };
 
 /**
- * El saldo de una billetera es DERIVADO, nunca guardado: saldo inicial más los
- * movimientos que hay en memoria. Así, apenas se agrega un movimiento de forma
- * optimista, el saldo de la billetera ya queda bien sin pedirle nada al
- * servidor. Misma regla que usa hydrate().
+ * De la fila de la base al movimiento de la app. Una sola traducción para la
+ * carga entera y para un movimiento suelto (el ajuste de un arqueo).
  */
-export function withBalances(accounts: Account[], transactions: Transaction[]): Account[] {
-  const delta = new Map<string, number>();
-  const pendiente = new Map<string, number>();
-  const ahora = Date.now();
+function aMovimiento(t: any): Transaction {
+  return {
+    user_id: t.user_id ?? null,
+    id: t.id,
+    type: t.type,
+    amount: Number(t.amount),
+    currency_id: t.currency_code.toLowerCase(),
+    category_id: t.category_id,
+    partner_id: t.partner_id ?? null,
+    settles_at: t.settles_at ?? null,
+    reference: t.reference ?? null,
+    account_id: t.wallet_id,
+    // Antes esto copiaba `related_transaction_id`, que es el id de OTRO
+    // movimiento y no de una billetera: al editar una transferencia el
+    // "Hasta" aparecía vacío.
+    destination_account_id: t.destination_wallet_id ?? null,
+    // Sólo en un ajuste por arqueo: lo saca del resultado (DB/053).
+    reconciliation_id: t.reconciliation_id ?? null,
+    description: t.description,
+    date: t.date,
+    period_month: t.period_month,
+    invoiced_at: t.invoiced_at,
+    import_batch: t.import_batch,
+    import_batch_id: t.import_batch_id ?? null,
+    is_checkpoint: t.is_checkpoint,
+    status: t.status || 'draft',
+    created_at: t.created_at,
+  };
+}
 
-  for (const tx of transactions) {
-    if (!tx.account_id) continue;
-
-    // La caja se mueve cuando se mueve la plata, no cuando ocurre el hecho: un
-    // cheque emitido en julio a cobrar en septiembre no toca la billetera hasta
-    // septiembre. Antes se sumaba todo sin mirar la fecha, así que el saldo
-    // descontaba cheques que todavía estaban en la calle: en Samurai eso hacía
-    // que Santander figurara en −$6.912.451 cuando en realidad tenía
-    // $7.205.371, con $14.117.822 comprometidos.
-    const cuando = new Date(tx.settles_at ?? tx.date).getTime();
-
-    if (cuando > ahora) {
-      pendiente.set(tx.account_id, (pendiente.get(tx.account_id) ?? 0) + Number(tx.amount));
-      continue;
-    }
-
-    // Ingresos y aportes suman; gastos, retiros, transferencias y cambios
-    // restan. Un aporte mueve caja aunque no sea resultado.
-    const d = signoEnCaja(tx.type) * Number(tx.amount);
-    delta.set(tx.account_id, (delta.get(tx.account_id) ?? 0) + d);
-
-    // Una transferencia es una sola fila (DB/051): resta en el origen —arriba,
-    // como cualquier transferencia— y suma acá en el destino. Misma cuenta que
-    // `wallet_expected_balance`.
-    if (tx.type === 'transfer' && tx.destination_account_id) {
-      const destino = tx.destination_account_id;
-      delta.set(destino, (delta.get(destino) ?? 0) + Number(tx.amount));
-    }
-  }
-
-  const propio = accounts.map((a) => ({
-    ...a,
-    balance: Number(a.initial_balance ?? 0) + (delta.get(a.id) ?? 0),
-    committed: pendiente.get(a.id) ?? 0,
-  }));
-
-  // Una billetera que agrupa no tiene movimientos propios: su saldo es la suma
-  // de sus subcuentas. Es lo que significa "cuánto efectivo hay" cuando el
-  // efectivo está repartido en tres cajas.
-  const hijas = new Map<string, typeof propio>();
-  for (const a of propio) {
-    if (!a.parent_id) continue;
-    const g = hijas.get(a.parent_id);
-    if (g) g.push(a);
-    else hijas.set(a.parent_id, [a]);
-  }
-
-  return propio.map((a) => {
-    const sub = hijas.get(a.id);
-    if (!sub) return a;
-    return {
-      ...a,
-      isGroup: true,
-      balance: a.balance + sub.reduce((s, h) => s + h.balance, 0),
-      committed: (a.committed ?? 0) + sub.reduce((s, h) => s + (h.committed ?? 0), 0),
-    };
-  });
+/** Los montos llegan como texto desde PostgREST (`numeric`). */
+function aArqueo(r: any): Reconciliation {
+  return {
+    ...r,
+    counted_amount: Number(r.counted_amount),
+    expected_amount: Number(r.expected_amount),
+    resolved_expected_amount: r.resolved_expected_amount == null ? null : Number(r.resolved_expected_amount),
+  };
 }
 
 const byDateDesc = <T extends { date: string }>(list: T[]) =>
@@ -348,15 +273,26 @@ interface FinanceState {
   loadActivity: (workspaceId: string, limit?: number) => Promise<ActivityEntry[]>;
   /** Panel de administración: quién se registró. Sólo responde a un admin. */
   loadRegisteredUsers: () => Promise<RegisteredUser[]>;
-  /** Registra un arqueo. El esperado lo calcula la base, no el cliente. */
+  /** Registra un arqueo. La hora y el esperado los pone la base, no el cliente. */
   recordReconciliation: (walletId: string, counted: number, note?: string) => Promise<Reconciliation>;
+  /**
+   * Lo que tenía que haber el día de un conteo, recalculado por la base con lo
+   * cargado HOY. Es el número contra el que se resuelve un pendiente.
+   */
+  esperadoAlContar: (rec: Reconciliation) => Promise<number>;
   /** Deshace un vaciado: revive sus movimientos y devuelve los saldos iniciales. */
   restaurarPurga: (purgeId: string) => Promise<number>;
+  /**
+   * Cierra un arqueo pendiente (DB/053). El motivo es obligatorio salvo en
+   * 'corrected'. `diferenciaVista` es la que mostraba la pantalla: la base se
+   * niega si ya no es esa (DB/054).
+   */
   resolveReconciliation: (
     id: string,
-    resolution: 'adjusted' | 'explained',
-    note?: string
-  ) => Promise<void>;
+    resolution: 'corrected' | 'explained' | 'adjusted',
+    motivo?: string,
+    diferenciaVista?: number
+  ) => Promise<Reconciliation>;
   inviteMember: (workspaceId: string, email: string, role?: WorkspaceRole) => Promise<'added' | 'invited'>;
   /** Cambia el rol de un miembro o de una invitacion todavia sin aceptar. */
   changeMemberRole: (workspaceId: string, member: WorkspaceMember, role: WorkspaceRole) => Promise<void>;
@@ -665,6 +601,7 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
       parent_id: w.parent_id ?? null,
       is_default: w.is_default === true,
       allows_deferred_payment: w.allows_deferred_payment === true,
+      arqueos_validos_desde: w.arqueos_validos_desde ?? null,
       color: '#3b82f6',
       icon: 'wallet',
       created_at: w.created_at
@@ -713,11 +650,7 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
       attachments: adjuntos.filter((a) => idsVisibles.has(a.transaction_id)),
       people,
       budgets: recorte?.sinPatrimonio ? [] : budgets,
-      reconciliations: (recorte?.sinPatrimonio ? [] : (reconciliationsRes as any).data || []).map((r: any) => ({
-        ...r,
-        counted_amount: Number(r.counted_amount),
-        expected_amount: Number(r.expected_amount),
-      })) as Reconciliation[],
+      reconciliations: (recorte?.sinPatrimonio ? [] : (reconciliationsRes as any).data || []).map(aArqueo),
       purges: ((purgesRes as any).data || []) as Purge[],
       accounts: recorte?.sinPatrimonio ? [] : conSaldos,
       partners: (recorte?.sinPatrimonio ? [] : (partnersRes as any).data || []).map((p: any) => ({
@@ -745,31 +678,9 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
         description: d.description,
         created_at: d.created_at
       })),
-      transactions: txsVisibles.map((t: any) => ({
-        user_id: t.user_id ?? null,
-        id: t.id,
-        type: t.type,
-        amount: Number(t.amount),
-        currency_id: t.currency_code.toLowerCase(),
-        category_id: t.category_id,
-        partner_id: t.partner_id ?? null,
-        settles_at: t.settles_at ?? null,
-        reference: t.reference ?? null,
-        account_id: t.wallet_id,
-        // Antes esto copiaba `related_transaction_id`, que es el id de OTRO
-        // movimiento y no de una billetera: al editar una transferencia el
-        // "Hasta" aparecía vacío.
-        destination_account_id: t.destination_wallet_id ?? null,
-        description: t.description,
-        date: t.date,
-        period_month: t.period_month,
-        invoiced_at: t.invoiced_at,
-        import_batch: t.import_batch,
-        import_batch_id: t.import_batch_id ?? null,
-        is_checkpoint: t.is_checkpoint,
-        status: t.status || 'draft',
-        created_at: t.created_at
-      })).sort((a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime()),
+      transactions: txsVisibles
+        .map(aMovimiento)
+        .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()),
       isHydrated: true,
       errorDeCarga: null,
     });
@@ -965,25 +876,16 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
   },
 
   recordReconciliation: async (walletId, counted, note) => {
+    // La hora del conteo y el esperado los pone la base, dentro de la misma
+    // transacción: nadie arquea contra un número calculado en el cliente.
     const { data, error } = await supabase.rpc('record_reconciliation', {
       w: walletId,
       counted,
       note_text: note ?? null,
     });
     if (error) throw error;
+    const saved = aArqueo(Array.isArray(data) ? data[0] : data);
 
-    const row = Array.isArray(data) ? data[0] : data;
-    const saved = {
-      ...row,
-      counted_amount: Number(row.counted_amount),
-      expected_amount: Number(row.expected_amount),
-    } as Reconciliation;
-
-    // Este es el unico caso donde esperar al servidor es correcto: el saldo
-    // esperado lo calcula la base dentro de la misma transaccion, para que
-    // nadie pueda arquear contra un numero calculado en el cliente. Pero una
-    // vez que volvio, se inserta en memoria y listo: no hay motivo para
-    // recargar los 1000 movimientos.
     // El conteo nuevo reemplaza al que hubiera abierto de esa billetera, igual
     // que lo hace la base (DB/040). Sin esto el anterior seguiría contando como
     // pendiente en memoria y la alerta mostraría dos diferencias de la misma
@@ -1005,8 +907,7 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
     // seguía mostrando otro número con "Arqueado hoy" abajo (2026-11-20: un
     // gasto de $513.975 en Bancos cargado desde otra sesión dos minutos antes).
     // Si no coinciden, esta pantalla está vieja: se recarga ANTES de mostrar el
-    // resultado, así no hay un ajuste asentado mientras la recarga está en
-    // vuelo y que ella después pise.
+    // resultado.
     const enPantalla = get().accounts.find((a) => a.id === walletId)?.balance;
     if (enPantalla === undefined || Math.abs(enPantalla - saved.expected_amount) >= 0.01) {
       await get().hydrate();
@@ -1014,94 +915,63 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
     return saved;
   },
 
+  esperadoAlContar: async (rec) => {
+    const { data, error } = await supabase.rpc('wallet_expected_balance', {
+      w: rec.wallet_id,
+      at_time: rec.counted_at,
+    });
+    if (error) throw error;
+    const enLaBase = Number(data);
+
+    // La misma cuenta con lo que tiene este navegador. Si da otra cosa, otro
+    // socio cargó o corrigió algo desde que se abrió la app: se recarga, así
+    // la fila, el aviso y este número dicen lo mismo.
+    const { accounts, transactions } = get();
+    const local = saldoAlDia(rec.wallet_id, accounts, transactions, diaDe(rec.counted_at));
+    if (local === null || Math.abs(local - enLaBase) >= 0.01) await get().hydrate();
+
+    return enLaBase;
+  },
+
   /**
-   * Cierra la diferencia de un arqueo.
-   *
-   * 'adjusted' asienta un movimiento por la diferencia: la plata que falta o
-   * sobra queda registrada como un hecho contable visible, no como una
-   * corrección silenciosa del saldo.
-   * 'explained' sólo deja constancia de que alguien la revisó y sabe por qué.
+   * Cierra la diferencia de un arqueo pendiente. Lo hace la base, en una sola
+   * transacción y con la diferencia recalculada ahí mismo (DB/053): el
+   * cliente no manda ningún monto. Antes el ajuste y el cierre eran dos
+   * escrituras desde acá, y dos socios tocando a la vez asentaban dos ajustes.
    */
-  resolveReconciliation: async (id, resolution, note) => {
-    const { reconciliations, appUserId, currentWorkspaceId } = get();
-    const rec = reconciliations.find((r) => r.id === id);
-    if (!rec) throw new Error('No se encontró el arqueo.');
-    if (!appUserId || !currentWorkspaceId) throw new Error('No hay un espacio activo.');
+  resolveReconciliation: async (id, resolution, motivo, diferenciaVista) => {
+    const { data, error } = await supabase.rpc('resolver_arqueo', {
+      arqueo: id,
+      resolucion: resolution,
+      motivo: motivo ?? null,
+      // Lo que la persona vio es lo que se asienta: si la base calcula otra
+      // diferencia, se niega en vez de asentar un monto que nadie vio (DB/054).
+      diferencia_vista: diferenciaVista ?? null,
+    });
+    if (error) throw error;
+    const saved = aArqueo(Array.isArray(data) ? data[0] : data);
 
-    let adjustmentId: string | null = null;
-
-    if (resolution === 'adjusted') {
-      const diff = rec.counted_amount - rec.expected_amount;
-      if (Math.abs(diff) >= 0.01) {
-        const wallet = get().accounts.find((a) => a.id === rec.wallet_id);
-        if (!wallet) throw new Error('No se encontró la billetera.');
-
-        // Categoría propia para que los ajustes sean identificables y no se
-        // mezclen con el gasto real del negocio.
-        const type = diff > 0 ? 'income' : 'expense';
-        const categoryId = await ensureAdjustmentCategory(currentWorkspaceId, appUserId, type);
-        const txId = crypto.randomUUID();
-        const description = `Ajuste por arqueo del ${new Date(rec.counted_at).toLocaleDateString('es-AR')}`;
-
-        const { error: txError } = await supabase.from('transactions').insert({
-          id: txId,
-          user_id: appUserId,
-          workspace_id: currentWorkspaceId,
-          wallet_id: rec.wallet_id,
-          category_id: categoryId,
-          type,
-          amount: Math.abs(diff),
-          currency_code: (wallet.currency_id || 'ars').toUpperCase(),
-          description,
-          date: rec.counted_at,
-          is_checkpoint: false,
-          status: 'reviewed',
-        });
-        if (txError) throw txError;
-        adjustmentId = txId;
-
-        // El movimiento de ajuste entra a la lista y mueve el saldo en el acto:
-        // sin esto habria que recargar la app para verlo.
-        const adjustment: Transaction = {
-          id: txId,
-          user_id: appUserId,
-          type,
-          amount: Math.abs(diff),
-          currency_id: wallet.currency_id || 'ars',
-          category_id: categoryId,
-          account_id: rec.wallet_id,
-          destination_account_id: null,
-          description,
-          status: 'reviewed',
-          date: rec.counted_at,
-          is_checkpoint: false,
-          created_at: nowIso(),
-        };
-        set((st) => ({
-          transactions: byDateDesc([adjustment, ...st.transactions]),
-          accounts: withBalances(st.accounts, byDateDesc([adjustment, ...st.transactions])),
-        }));
-      }
+    // El ajuste lo creó la base: se trae esa fila sola, no los 1800
+    // movimientos. Si no llega, se recarga todo antes que mostrar un saldo que
+    // no lo incluye.
+    let ajuste: Transaction | null = null;
+    if (saved.adjustment_transaction_id) {
+      const { data: fila } = await supabase
+        .from('transactions')
+        .select('*')
+        .eq('id', saved.adjustment_transaction_id)
+        .maybeSingle();
+      if (fila) ajuste = aMovimiento(fila);
+      else await get().hydrate();
     }
 
-    const { error } = await supabase
-      .from('wallet_reconciliations')
-      .update({
-        status: 'resolved',
-        resolution,
-        adjustment_transaction_id: adjustmentId,
-        note: note ?? null,
-      })
-      .eq('id', id);
-    if (error) throw error;
-
-    set((st) => ({
-      reconciliations: st.reconciliations.map((r) =>
-        r.id === id
-          ? { ...r, status: 'resolved', resolution, adjustment_transaction_id: adjustmentId, note: note ?? null }
-          : r
-      ),
-    }));
+    set((st) => {
+      const reconciliations = st.reconciliations.map((r) => (r.id === id ? saved : r));
+      if (!ajuste || st.transactions.some((t) => t.id === ajuste!.id)) return { reconciliations };
+      const transactions = byDateDesc([ajuste, ...st.transactions]);
+      return { reconciliations, transactions, accounts: withBalances(st.accounts, transactions) };
+    });
+    return saved;
   },
 
   inviteMember: async (workspaceId: string, email: string, role: WorkspaceRole = 'member') => {
@@ -1284,6 +1154,11 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
   updateTransaction: async (id, data) => {
     const before = get().transactions.find((t) => t.id === id);
     if (!before) return;
+    // La base lo rechaza (DB/054); acá se dice por qué antes de intentarlo.
+    if (esAjusteDeArqueo(before)) {
+      toast.error(AJUSTE_NO_SE_EDITA);
+      return;
+    }
     if (!puedeCambiar(before, get().appUserId, rolVigente())) {
       toast.error(SOLO_QUIEN_LO_CARGO);
       return;
@@ -1324,6 +1199,11 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
   removeTransaction: async (id) => {
     const before = get().transactions.find((t) => t.id === id);
     if (!before) return;
+    // La base lo rechaza (DB/054); acá se dice por qué antes de intentarlo.
+    if (esAjusteDeArqueo(before)) {
+      toast.error(AJUSTE_NO_SE_EDITA);
+      return;
+    }
     if (!puedeCambiar(before, get().appUserId, rolVigente())) {
       toast.error(SOLO_QUIEN_LO_CARGO);
       return;

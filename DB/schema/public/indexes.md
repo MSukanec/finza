@@ -1,9 +1,9 @@
 # Database Schema (Auto-generated)
-> Generated: 2026-11-12T17:52:18.578Z
+> Generated: 2026-11-30T23:33:11.272Z
 > Source: Supabase PostgreSQL (read-only introspection)
 > ⚠️ This file is auto-generated. Do NOT edit manually.
 
-## [PUBLIC] Indexes (39, excluding PKs)
+## [PUBLIC] Indexes (41, excluding PKs)
 
 | Table | Index | Definition |
 |-------|-------|------------|
@@ -34,10 +34,12 @@
 | transactions | transactions_purga_idx | `CREATE INDEX transactions_purga_idx ON public.transactions USING btree (purge...` |
 | transactions | transactions_reference_idx | `CREATE INDEX transactions_reference_idx ON public.transactions USING btree (w...` |
 | transactions | transactions_settles_idx | `CREATE INDEX transactions_settles_idx ON public.transactions USING btree (wor...` |
+| transactions | transactions_un_ajuste_por_arqueo | `CREATE UNIQUE INDEX transactions_un_ajuste_por_arqueo ON public.transactions ...` |
 | users | users_auth_id_key | `CREATE UNIQUE INDEX users_auth_id_key ON public.users USING btree (auth_id)` |
 | users | users_email_key | `CREATE UNIQUE INDEX users_email_key ON public.users USING btree (email)` |
 | wallet_reconciliations | reconciliations_pending_idx | `CREATE INDEX reconciliations_pending_idx ON public.wallet_reconciliations USI...` |
 | wallet_reconciliations | reconciliations_wallet_idx | `CREATE INDEX reconciliations_wallet_idx ON public.wallet_reconciliations USIN...` |
+| wallet_reconciliations | wallet_reconciliations_un_pendiente_por_billetera | `CREATE UNIQUE INDEX wallet_reconciliations_un_pendiente_por_billetera ON publ...` |
 | wallets | idx_wallets_workspace | `CREATE INDEX idx_wallets_workspace ON public.wallets USING btree (workspace_id)` |
 | wallets | wallets_alive_idx | `CREATE INDEX wallets_alive_idx ON public.wallets USING btree (workspace_id) W...` |
 | wallets | wallets_parent_idx | `CREATE INDEX wallets_parent_idx ON public.wallets USING btree (parent_id) WHE...` |

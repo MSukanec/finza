@@ -1,9 +1,113 @@
 # Database Schema (Auto-generated)
-> Generated: 2026-11-12T17:52:18.578Z
+> Generated: 2026-11-30T23:33:11.272Z
 > Source: Supabase PostgreSQL (read-only introspection)
 > ⚠️ This file is auto-generated. Do NOT edit manually.
 
-## [PUBLIC] Functions (chunk 3: transaction_fingerprint — workspace_role)
+## [PUBLIC] Functions (chunk 3: restaurar_purga — workspace_role)
+
+### `restaurar_purga(purga uuid)` 🔐
+
+- **Returns**: integer
+- **Kind**: function | VOLATILE | SECURITY DEFINER
+
+<details><summary>Source</summary>
+
+```sql
+CREATE OR REPLACE FUNCTION public.restaurar_purga(purga uuid)
+ RETURNS integer
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+DECLARE
+    v_ws    uuid;
+    v_hecho timestamptz;
+    v_filas integer;
+BEGIN
+    SELECT workspace_id, restored_at INTO v_ws, v_hecho FROM public.purges WHERE id = purga;
+
+    IF v_ws IS NULL OR NOT public.is_workspace_owner(v_ws) THEN
+        RAISE EXCEPTION 'El vaciado no existe, o solo el administrador puede deshacerlo';
+    END IF;
+    IF v_hecho IS NOT NULL THEN
+        RAISE EXCEPTION 'Ese vaciado ya se restauró el %', v_hecho::date;
+    END IF;
+
+    PERFORM set_config('app.silenciar_historial', 'on', true);
+
+    UPDATE public.transactions
+       SET deleted_at = NULL
+     WHERE purge_id = purga AND deleted_at IS NOT NULL;
+    GET DIAGNOSTICS v_filas = ROW_COUNT;
+
+    UPDATE public.wallets w
+       SET initial_balance = (b.valor->>'initial_balance')::numeric
+      FROM (SELECT jsonb_array_elements(balances) AS valor FROM public.purges WHERE id = purga) b
+     WHERE w.id = (b.valor->>'wallet_id')::uuid;
+
+    -- DB/054.
+    UPDATE public.wallet_reconciliations
+       SET status = 'resolved', resolution = 'superseded',
+           resolved_by = public.current_user_id(), resolved_at = now()
+     WHERE workspace_id = v_ws AND status = 'pending' AND deleted_at IS NULL;
+    UPDATE public.wallets SET arqueos_validos_desde = now()
+     WHERE workspace_id = v_ws AND deleted_at IS NULL;
+
+    UPDATE public.purges SET restored_at = now() WHERE id = purga;
+
+    RETURN v_filas;
+END;
+$function$
+```
+</details>
+
+### `set_transaction_fingerprint()`
+
+- **Returns**: trigger
+- **Kind**: function | VOLATILE | SECURITY INVOKER
+
+<details><summary>Source</summary>
+
+```sql
+CREATE OR REPLACE FUNCTION public.set_transaction_fingerprint()
+ RETURNS trigger
+ LANGUAGE plpgsql
+AS $function$
+BEGIN
+    NEW.fingerprint := public.transaction_fingerprint(
+        NEW.wallet_id, NEW.date, NEW.amount, NEW.type::text, NEW.description
+    );
+    RETURN NEW;
+END;
+$function$
+```
+</details>
+
+### `sync_user_profile()` 🔐
+
+- **Returns**: trigger
+- **Kind**: function | VOLATILE | SECURITY DEFINER
+
+<details><summary>Source</summary>
+
+```sql
+CREATE OR REPLACE FUNCTION public.sync_user_profile()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+BEGIN
+    UPDATE public.users u
+       SET avatar_url = COALESCE(public.avatar_de_metadata(NEW.raw_user_meta_data), u.avatar_url),
+           full_name  = COALESCE(NULLIF(NEW.raw_user_meta_data->>'full_name', ''), u.full_name),
+           email      = COALESCE(NEW.email, u.email)
+     WHERE u.auth_id = NEW.id;
+    RETURN NEW;
+END;
+$function$
+```
+</details>
 
 ### `transaction_fingerprint(p_wallet uuid, p_date timestamp with time zone, p_amount numeric, p_type text, p_description text)`
 
@@ -261,6 +365,14 @@ BEGIN
        SET initial_balance = 0
      WHERE workspace_id = ws AND deleted_at IS NULL AND initial_balance <> 0;
 
+    -- DB/054.
+    UPDATE public.wallet_reconciliations
+       SET status = 'resolved', resolution = 'superseded',
+           resolved_by = public.current_user_id(), resolved_at = now()
+     WHERE workspace_id = ws AND status = 'pending' AND deleted_at IS NULL;
+    UPDATE public.wallets SET arqueos_validos_desde = now()
+     WHERE workspace_id = ws AND deleted_at IS NULL;
+
     UPDATE public.purges SET transactions_count = v_filas WHERE id = v_id;
 
     RETURN v_id;
@@ -285,6 +397,7 @@ CREATE OR REPLACE FUNCTION public.wallet_expected_balance(w uuid, at_time timest
 AS $function$
 DECLARE
     v_ws  uuid;
+    v_dia date := public.dia_local(at_time);
     v_bal numeric;
 BEGIN
     SELECT workspace_id INTO v_ws FROM public.wallets WHERE id = w;
@@ -310,7 +423,7 @@ BEGIN
               WHERE t.wallet_id IN (SELECT id FROM alcance)
                 AND t.workspace_id = v_ws
                 AND t.deleted_at IS NULL
-                AND COALESCE(t.settles_at, t.date) <= at_time
+                AND public.dia_local(COALESCE(t.settles_at, t.date)) <= v_dia
            ), 0)
          -- Lo que entra por transferencia desde otra billetera (DB/051).
          + COALESCE((
@@ -320,7 +433,7 @@ BEGIN
                 AND t.type = 'transfer'
                 AND t.workspace_id = v_ws
                 AND t.deleted_at IS NULL
-                AND COALESCE(t.settles_at, t.date) <= at_time
+                AND public.dia_local(COALESCE(t.settles_at, t.date)) <= v_dia
            ), 0)
       INTO v_bal
       FROM alcance a;

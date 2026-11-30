@@ -2,7 +2,7 @@
 
 import type { Transaction } from '@/lib/types';
 import { useFinanceStore } from '@/stores/finance-store';
-import { esMovimientoDeSocio } from '@/lib/money';
+import { esMovimientoDeSocio, esAjusteDeArqueo } from '@/lib/money';
 import { formatMoney, montoParaMostrar } from '@/lib/money';
 import { cn, parseLocalDate } from '@/lib/utils';
 import {
@@ -17,6 +17,7 @@ import {
   HandCoins,
   Landmark,
   Paperclip,
+  Scale,
 } from 'lucide-react';
 import { useGlobalDialog } from '@/components/providers/dialog-provider';
 import { UserAvatar, personName } from '@/components/ui/user-avatar';
@@ -183,6 +184,18 @@ export function TransactionList({ transactions, onEdit }: TransactionListProps) 
                           {account?.name || 'Sin billetera'}
                           {destination && ` → ${destination.name}`}
                         </span>
+                        {/* Un ajuste por arqueo mueve la caja pero no es venta
+                            ni gasto (DB/053): sin la marca, alguien lo buscaría
+                            en el resultado y no lo encontraría. */}
+                        {esAjusteDeArqueo(tx) && (
+                          <span
+                            className="inline-flex shrink-0 items-center gap-0.5"
+                            title="Ajuste por arqueo: mueve el saldo, no cuenta en el resultado"
+                          >
+                            <Scale className="size-3" />
+                            Ajuste de arqueo
+                          </span>
+                        )}
                         {(adjuntosPorMovimiento.get(tx.id) ?? 0) > 0 && (
                           <span
                             className="inline-flex shrink-0 items-center gap-0.5"
@@ -244,6 +257,9 @@ export function TransactionList({ transactions, onEdit }: TransactionListProps) 
                       >
                         <Flag className="size-4" />
                       </IconButton>
+                      {/* Un ajuste por arqueo no se borra (DB/054): se corrige
+                          volviendo a contar. Marcarlo como revisado, sí. */}
+                      {!esAjusteDeArqueo(tx) && (
                       <IconButton
                         label="Eliminar"
                         destructive
@@ -257,6 +273,7 @@ export function TransactionList({ transactions, onEdit }: TransactionListProps) 
                       >
                         <Trash2 className="size-4" />
                       </IconButton>
+                      )}
                     </div>
                     )}
                   </div>

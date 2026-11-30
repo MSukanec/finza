@@ -15,6 +15,7 @@ import { PageLayout } from '@/components/layout/page-layout';
 import { Kpi } from '@/components/ui/panel';
 import { BorrarConReemplazo } from '@/components/borrar-con-reemplazo';
 import { describirUsoDeBilletera } from '@/lib/cuentas';
+import { cuadra, diferenciaVigente, estadoDeLaBilletera, pendienteDe, sobranOFaltan } from '@/lib/arqueo';
 import type { Account } from '@/lib/types';
 
 // Native UI Accordion Helper Component (Same pattern used in Categories)
@@ -24,38 +25,25 @@ export function AccountsView() {
   const removeAccount = useFinanceStore((s) => s.removeAccount);
   const [borrando, setBorrando] = useState<Account | null>(null);
 
-  /** Último arqueo por billetera, para mostrarlo y para marcar pendientes. */
-  const lastByWallet = useMemo(() => {
-    const out = new Map<string, (typeof reconciliations)[number]>();
-    for (const r of reconciliations) {
-      const prev = out.get(r.wallet_id);
-      if (!prev || new Date(r.counted_at) > new Date(prev.counted_at)) out.set(r.wallet_id, r);
-    }
-    return out;
-  }, [reconciliations]);
-
-  const hasPending = (walletId: string) =>
-    reconciliations.some((r) => r.wallet_id === walletId && r.status === 'pending');
+  const accounts = useFinanceStore((s) => s.accounts);
+  const transactions = useFinanceStore((s) => s.transactions);
 
   /**
-   * El arqueo pendiente de una billetera, si lo hay.
-   *
-   * Se devuelve entero y no una etiqueta: la fila necesita los NÚMEROS. Antes
-   * sólo decía "Diferencia sin resolver", que avisa que algo no cierra y no
-   * dice ni cuánto contaste ni cuánto falta — justo los dos datos por los que
-   * uno mira esa fila.
+   * La diferencia ABIERTA de cada billetera, la de hoy: lo contado contra lo
+   * que la app tiene para ese día con lo cargado ahora. Antes la fila mostraba
+   * la foto del momento de contar, y después de cargar lo que faltaba seguía
+   * diciendo "sobran $818.876" cuando eran $431.216.
    */
-  const pendingOf = (walletId: string) =>
-    reconciliations.find((r) => r.wallet_id === walletId && r.status === 'pending') ?? null;
-
-  const lastCountLabel = (walletId: string) => {
-    const last = lastByWallet.get(walletId);
-    if (!last) return 'Sin arquear';
-    const days = Math.round((Date.now() - +new Date(last.counted_at)) / 86400000);
-    return days === 0 ? 'Arqueado hoy' : `Arqueado hace ${days} d`;
-  };
-
-  const accounts = useFinanceStore((s) => s.accounts);
+  const abiertas = useMemo(() => {
+    const out = new Map<string, number>();
+    for (const a of accounts) {
+      const rec = pendienteDe(reconciliations, a.id);
+      if (!rec) continue;
+      const vigente = diferenciaVigente(rec, accounts, transactions);
+      out.set(a.id, vigente ? vigente.diferencia : rec.counted_amount - rec.expected_amount);
+    }
+    return out;
+  }, [accounts, reconciliations, transactions]);
   const currencies = useFinanceStore((s) => s.currencies);
   const primaryCurrencyId = useFinanceStore((s) => s.primaryCurrencyId);
   const openSheet = useUIStore((s) => s.openSheet);
@@ -214,44 +202,30 @@ export function AccountsView() {
                              </div>
 
                              <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1.5 text-right">
-                                 {/* Dos números distintos y hay que decir cuál es cuál:
-                                     arriba SIEMPRE el saldo que calculó la app, y la línea
-                                     de abajo lo aclara. Antes decía "Arqueado hoy" debajo
-                                     del saldo, así que ese número se leía como si fuera lo
-                                     que la persona había contado. */}
-                                 <div className="flex min-w-[80px] flex-col items-end text-sm font-semibold tabular-nums">
-                                     <span className={cn(acc.balance < 0 ? "text-expense" : "")}>
-                                         {formatMoney(acc.balance, group.currency)}
-                                     </span>
-                                     <span className="text-[10px] font-normal text-muted-foreground">
-                                        {acc.isGroup
-                                          ? 'Se arquea por caja'
-                                          : pendingOf(acc.id)
-                                            ? 'Según la app'
-                                            : lastCountLabel(acc.id)}
-                                     </span>
-                                 </div>
-
-                                 {/* Lo que se contó y la diferencia, con NÚMEROS. Antes la
-                                     fila sólo decía "Diferencia sin resolver": avisaba que
-                                     algo no cerraba y no decía ni cuánto se contó ni cuánto
-                                     falta, que son los dos datos por los que uno mira. */}
+                                 {/* Arriba SIEMPRE el saldo que calcula la app; abajo, qué
+                                     tan confiable es ese número. "Arqueado" sólo cuando
+                                     la app quedó igual a lo contado: antes lo decía
+                                     aunque el conteo no hubiera cuadrado.
+                                     La diferencia abierta va como TEXTO y no como una
+                                     pastilla de color: parecía un tercer botón. */}
                                  {(() => {
-                                     const pend = pendingOf(acc.id);
-                                     if (!pend) return null;
-                                     const diff = pend.counted_amount - pend.expected_amount;
+                                     const abierta = abiertas.get(acc.id);
+                                     const estado = estadoDeLaBilletera(reconciliations, acc);
                                      return (
-                                         <div className={cn(
-                                             'flex shrink-0 flex-col items-end rounded-lg px-2.5 py-1 text-xs tabular-nums',
-                                             diff < 0 ? 'bg-expense/12 text-expense' : 'bg-income/12 text-income'
-                                         )}>
-                                             <span className="font-semibold">
-                                                 {formatMoney(pend.counted_amount, group.currency)}
+                                         <div className="flex min-w-[80px] flex-col items-end text-sm font-semibold tabular-nums">
+                                             <span className={cn(acc.balance < 0 ? "text-expense" : "")}>
+                                                 {formatMoney(acc.balance, group.currency)}
                                              </span>
-                                             <span className="text-[10px] opacity-90">
-                                                 contado · {diff < 0 ? 'faltan ' : 'sobran '}
-                                                 {formatMoney(Math.abs(diff), group.currency)}
+                                             <span className="text-[11px] font-normal text-muted-foreground">
+                                                {acc.isGroup ? 'Se arquea por caja' : estado.texto}
                                              </span>
+                                             {abierta !== undefined && (
+                                                 <span className={cn('text-[11px] font-medium', cuadra(abierta) ? 'text-income' : 'text-expense')}>
+                                                     {cuadra(abierta)
+                                                         ? 'Ya cuadra: falta cerrar el arqueo'
+                                                         : `${sobranOFaltan(abierta)} ${formatMoney(Math.abs(abierta), group.currency)} sin resolver`}
+                                                 </span>
+                                             )}
                                          </div>
                                      );
                                  })()}
@@ -259,6 +233,9 @@ export function AccountsView() {
                                  {/* Arqueo es una acción propia y separada de editar la
                                      billetera: registrar cuánto hay hoy no es lo mismo que
                                      cambiar con cuánto se arrancó.
+                                     Con una diferencia abierta dice "Resolver" y abre ESE
+                                     conteo, no uno nuevo: antes volvía a contar, y Ariel
+                                     contó siete veces la misma plata (2026-11-20).
                                      Una billetera que agrupa no se arquea: no hay
                                      una caja que contar, hay tres. */}
                                  {!acc.isGroup && (
@@ -267,17 +244,20 @@ export function AccountsView() {
                                          e.stopPropagation();
                                          openSheet('reconcile-wallet', { walletId: acc.id });
                                      }}
-                                     title="Contar la plata real y compararla con la app"
+                                     title={abiertas.has(acc.id)
+                                         ? 'Ver la diferencia abierta y decidir qué hacer'
+                                         : 'Contar la plata real y compararla con la app'}
+                                     aria-label={abiertas.has(acc.id) ? `Resolver el arqueo de ${acc.name}` : `Arquear ${acc.name}`}
                                      className={cn(
                                         'flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-sm font-medium transition-colors',
-                                        hasPending(acc.id)
+                                        abiertas.has(acc.id)
                                             ? 'border-expense/30 bg-expense/10 text-expense hover:bg-expense/20'
                                             : 'border-border text-muted-foreground hover:bg-accent hover:text-foreground'
                                      )}
                                  >
                                      <Scale className="size-4" />
                                      <span className="hidden sm:inline">
-                                        {hasPending(acc.id) ? 'Resolver' : 'Arquear'}
+                                        {abiertas.has(acc.id) ? 'Resolver' : 'Arquear'}
                                      </span>
                                  </button>
                                  )}

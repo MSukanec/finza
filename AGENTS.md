@@ -234,6 +234,69 @@ que evita que un vaciado de 1500 movimientos deje 1500 entradas y vuelva el
 historial inservible justo el día que más se lo necesita. El flag es local a la
 transacción. Si se recrean esos triggers, **hay que volver a poner el WHEN**.
 
+## Arqueos
+
+Contar la plata real y compararla con la app (DB/022, DB/040, DB/053).
+Revisado punta a punta el 2026-11-30 a partir de lo que pasó con Bancos en
+Samurai: un "cuadra" que dejó de cuadrar al mediodía sin que nadie tocara nada,
+siete conteos seguidos porque "Resolver" volvía a contar, y una diferencia que
+quedó congelada después de cargar lo que faltaba.
+
+- **Se compara el DÍA, no la hora.** `dia_local()` en la base y `diaDe()` en
+  `src/lib/dias.ts`, con la misma zona. Las fechas se guardan con una hora
+  arbitraria (09:00 las importadas, 12:00 las cargadas a mano): comparadas con
+  `now()`, un pago con "Se paga hoy" contaba o no según la hora. Todo lo que
+  decide si la plata ya se movió —saldo, arqueo, pagos programados,
+  comprometido— compara días. `check:ui` falla si una fecha de pago se compara
+  contra el reloj.
+- **Un arqueo sólo se escribe por funciones.** `record_reconciliation(w,
+  contado, nota)` —la hora la pone la base— y `resolver_arqueo(arqueo,
+  'corrected' | 'explained' | 'adjusted', motivo)`. La tabla no tiene INSERT ni
+  UPDATE para `authenticated`: lo contado y lo esperado son hechos.
+- **Una sola diferencia abierta por billetera** (índice único), y "Resolver"
+  abre ESA, no un conteo nuevo.
+- **`expected_amount` es la foto del momento y no se toca.** Lo que se resuelve
+  se resuelve contra el esperado RECALCULADO para el día del conteo con lo
+  cargado al resolver (`resolved_expected_amount`): si en el medio se cargó lo
+  que faltaba, la diferencia se achica. El monto del ajuste lo calcula la base;
+  el cliente no manda ninguno.
+- **Dejar constancia y ajustar piden motivo.** 'corrected' sólo entra si ya
+  cuadra.
+- **Un ajuste por arqueo no es resultado** (decidido con el usuario el
+  2026-11-30). `transactions.reconciliation_id` lo marca y sólo lo puede poner
+  una función de la base: el trigger `check_ajuste_de_arqueo` lo rechaza si
+  `current_user` es `authenticated`, así nadie esconde un gasto disfrazándolo.
+  `afectaResultado()` lo excluye, y toda pantalla que sume ingresos o egresos
+  tiene que pasar por ahí (`check:ui` lo exige para las que existen; una
+  nueva, agregala a la lista).
+- **Un ajuste no se edita ni se borra** desde la app (DB/054): ni monto, ni
+  tipo, ni categoría, ni billetera, ni fecha, ni baja, ni DELETE. Si se
+  pudiera, un ajuste se convertía en un gasto escondido del resultado con el
+  arqueo diciendo "ajustado". Se corrige como un asiento: volviendo a contar.
+  Sí se cambian la descripción, el comprobante y la marca de revisión.
+- **Lo que se vio es lo que se asienta.** La pantalla manda la diferencia que
+  mostraba (`diferencia_vista`) y la base se niega si la suya es otra; además
+  los botones de cerrar esperan el número de la base.
+- **El día del conteo incluye lo que se cargue después con esa fecha**, y la
+  app no puede saber si pasó antes o después de contar. Por eso la primera
+  pista y el aviso de "Ajustar" lo dicen (`cargadosDespuesDeContar`).
+- **Fusionar, vaciar y restaurar cierran las diferencias abiertas** y marcan
+  `wallets.arqueos_validos_desde`: lo contado antes no verifica el saldo
+  nuevo. Toda función que cambie el saldo de una billetera de golpe tiene que
+  hacer lo mismo.
+- `clone_workspace` es SECURITY DEFINER desde DB/054 (los arqueos sólo se
+  escriben así) y copia lo que cambia saldos: fecha de pago, subcuentas,
+  socios, arqueos y ajustes. `check:arqueos` compara el clon con el original.
+- La pantalla repite las reglas en `src/lib/arqueo.ts` (diferencia vigente,
+  estado de la fila, pistas) para no esperar a la base. Si la cuenta local y la
+  de la base dan distinto, la app recarga (`esperadoAlContar`).
+
+**Después de tocar arqueos, saldos o fechas de pago, correr `npm run
+check:arqueos`**: ataca cada regla como socio, como encargada y como alguien de
+afuera, y compara el saldo de cada billetera real calculado por la app y por la
+base. Las reglas del lado de la app están en `check:ui`
+(`check-arqueo-memoria.mjs`).
+
 ## Adaptadores
 
 `src/lib/import/pdf.ts` extrae texto con posiciones de un PDF, sin dependencias

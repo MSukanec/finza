@@ -1,5 +1,5 @@
 # Database Schema (Auto-generated)
-> Generated: 2026-11-12T17:52:18.578Z
+> Generated: 2026-11-30T23:33:11.272Z
 > Source: Supabase PostgreSQL (read-only introspection)
 > ⚠️ This file is auto-generated. Do NOT edit manually.
 
@@ -197,6 +197,7 @@
 | purge_id | uuid | ✓ |  | FK → purges.id |
 | reference | text | ✓ |  |  |
 | destination_wallet_id | uuid | ✓ |  | FK → wallets.id |
+| reconciliation_id | uuid | ✓ |  | FK → wallet_reconciliations.id |
 
 ### `users`
 
@@ -230,6 +231,10 @@
 | deleted_at | timestamptz | ✓ |  |  |
 | created_at | timestamptz | ✗ | now() |  |
 | updated_at | timestamptz | ✗ | now() |  |
+| resolution_note | text | ✓ |  |  |
+| resolved_expected_amount | numeric | ✓ |  |  |
+| resolved_by | uuid | ✓ |  | FK → users.id |
+| resolved_at | timestamptz | ✓ |  |  |
 
 ### `wallets`
 
@@ -249,6 +254,7 @@
 | parent_id | uuid | ✓ |  | FK → wallets.id |
 | is_default | bool | ✗ | false |  |
 | allows_deferred_payment | bool | ✗ | false |  |
+| arqueos_validos_desde | timestamptz | ✓ |  |  |
 
 ### `workspace_invitations`
 

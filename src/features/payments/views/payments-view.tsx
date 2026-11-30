@@ -8,6 +8,7 @@ import { Panel, Kpi } from '@/components/ui/panel';
 import { formatMoney } from '@/lib/money';
 import { saldoTotal } from '@/lib/cuentas';
 import { cn, parseLocalDate } from '@/lib/utils';
+import { diaDe, diasEntre, hoy, sumarDias } from '@/lib/dias';
 import type { Transaction } from '@/lib/types';
 import { CalendarClock, AlertTriangle, Wallet, TrendingDown, CheckCircle2 } from 'lucide-react';
 
@@ -38,14 +39,20 @@ export function PaymentsView() {
   const { pendientes, vencidos, total, en30, disponible } = useMemo(() => {
     const conFecha = transactions.filter((t) => t.settles_at);
 
+    // Por DÍA, igual que el saldo (DB/053): lo que se paga hoy ya está
+    // descontado de la billetera, así que no está pendiente. Comparado por
+    // hora, un pago de hoy figuraba descontado y pendiente a la vez hasta el
+    // mediodía, y "¿llego?" lo restaba dos veces.
+    const hoyDia = hoy(ahora);
     const pendientes = conFecha
-      .filter((t) => +new Date(t.settles_at!) > ahora)
+      .filter((t) => diaDe(t.settles_at!) > hoyDia)
       .sort((a, b) => +new Date(a.settles_at!) - +new Date(b.settles_at!));
 
     // Pasó la fecha y sigue marcado como no liquidado: o se cobró y nadie lo
     // registró, o hay que reclamarlo. En los dos casos hay que mirarlo.
+    const haceUnaSemana = sumarDias(hoyDia, -7);
     const vencidos = conFecha
-      .filter((t) => +new Date(t.settles_at!) <= ahora && +new Date(t.settles_at!) > ahora - 7 * DIA)
+      .filter((t) => diaDe(t.settles_at!) <= hoyDia && diaDe(t.settles_at!) > haceUnaSemana)
       .sort((a, b) => +new Date(b.settles_at!) - +new Date(a.settles_at!));
 
     const salida = (t: Transaction) =>
@@ -56,7 +63,7 @@ export function PaymentsView() {
       vencidos,
       total: pendientes.reduce((s, t) => s + salida(t), 0),
       en30: pendientes
-        .filter((t) => +new Date(t.settles_at!) <= ahora + 30 * DIA)
+        .filter((t) => diaDe(t.settles_at!) <= sumarDias(hoyDia, 30))
         .reduce((s, t) => s + salida(t), 0),
       // Sólo las raíces: el agrupador ya trae el saldo de sus cajas.
       disponible: saldoTotal(accounts),
@@ -212,7 +219,9 @@ function Fila({
   onEdit: () => void;
 }) {
   const cuando = parseLocalDate(tx.settles_at!);
-  const dias = Math.ceil((+cuando - ahora) / DIA);
+  // En días del negocio, no en horas: un pago de mañana a las 09:00 visto hoy
+  // a las 08:00 son 25 horas, y con horas decía "en 2 días".
+  const dias = diasEntre(hoy(ahora), diaDe(tx.settles_at!));
   const billetera = accounts.find((a) => a.id === tx.account_id)?.name;
   const salida = tx.type === 'expense' || tx.type === 'withdrawal';
 

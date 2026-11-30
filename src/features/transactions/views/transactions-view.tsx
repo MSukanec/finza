@@ -31,6 +31,13 @@ export function TransactionsView() {
     if (partnerParam) {
       setFilterPartnerId(partnerParam);
     }
+    // Desde un arqueo que no cuadra: "Buscar lo que falta cargar". El enlace
+    // existía desde el principio y esta pantalla nunca leyó el parámetro, así
+    // que abría todos los movimientos sin filtrar.
+    const walletParam = searchParams.get('wallet');
+    if (walletParam) {
+      setFilterWalletId(walletParam);
+    }
   }, [searchParams]);
 
   const [filterGroupId, setFilterGroupId] = useState<string>('all');

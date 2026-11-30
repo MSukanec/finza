@@ -107,11 +107,21 @@ export function parseMoneyInput(value: string): number {
  * 5,1%.
  *
  * Toda pantalla que sume ingresos, egresos o resultado tiene que filtrar por
- * acá. Las transferencias tampoco son resultado: mueven plata entre billeteras
- * propias.
+ * acá —`check:ui` lo exige—. Las transferencias tampoco son resultado: mueven
+ * plata entre billeteras propias.
+ *
+ * Un ajuste por arqueo tampoco (DB/053, decidido con el usuario el
+ * 2026-11-30): corrige lo que la app tenía mal cargado, no es una venta ni un
+ * gasto. En noviembre de 2026 los ajustes llevaban el resultado de Samurai de
+ * +$7,06M a +$24,95M.
  */
-export function afectaResultado(t: { type: TransactionType }): boolean {
-  return t.type === 'income' || t.type === 'expense';
+export function afectaResultado(t: { type: TransactionType; reconciliation_id?: string | null }): boolean {
+  return (t.type === 'income' || t.type === 'expense') && !esAjusteDeArqueo(t);
+}
+
+/** Si el movimiento es el ajuste que asentó un arqueo. Lo marca la base. */
+export function esAjusteDeArqueo(t: { reconciliation_id?: string | null }): boolean {
+  return !!t.reconciliation_id;
 }
 
 /** Si el movimiento es plata de un socio, y no del negocio. */

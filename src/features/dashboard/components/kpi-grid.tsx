@@ -4,7 +4,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { useFinanceStore } from '@/stores/finance-store';
 import { saldoTotal } from '@/lib/cuentas';
 import { EXCHANGE_RATES } from '@/lib/mock-data';
-import { formatMoney } from '@/lib/money';
+import { formatMoney, afectaResultado } from '@/lib/money';
+import { diaDe, hoy, sumarDias } from '@/lib/dias';
 import { parseLocalDate, cn } from '@/lib/utils';
 import { Eye, EyeOff, TrendingDown, TrendingUp, Wallet, Scale } from 'lucide-react';
 import { Kpi } from '@/components/ui/panel';
@@ -64,23 +65,28 @@ export function KpiGrid() {
     let prevExpense = 0;
 
     for (const t of transactions) {
+      // Sin aportes, retiros, transferencias ni ajustes por arqueo.
+      if (!afectaResultado(t)) continue;
       const d = parseLocalDate(t.date);
       const v = toPrimary(t.amount, t.currency_id);
       if (d >= startOfMonth) {
         if (t.type === 'income') income += v;
-        else if (t.type === 'expense') expense += v;
+        else expense += v;
       } else if (d >= startOfPrev) {
         if (t.type === 'income') prevIncome += v;
-        else if (t.type === 'expense') prevExpense += v;
+        else prevExpense += v;
       }
     }
 
     // Lo que ya está comprometido y sale en el próximo mes: cheques y pagos a
-    // plazo. Es plata que sigue en la billetera pero ya no es tuya.
+    // plazo. Es plata que sigue en la billetera pero ya no es tuya. Por día,
+    // igual que el saldo (DB/053): lo que se paga hoy ya está descontado.
+    const hoyDia = hoy(now);
+    const en30Dia = sumarDias(hoyDia, 30);
     const en30 = transactions.reduce((s, t) => {
       if (!t.settles_at) return s;
-      const cuando = +parseLocalDate(t.settles_at);
-      if (cuando <= +now || cuando > +now + 30 * 86400000) return s;
+      const dia = diaDe(t.settles_at);
+      if (dia <= hoyDia || dia > en30Dia) return s;
       const v = toPrimary(t.amount, t.currency_id);
       return s + (t.type === 'expense' || t.type === 'withdrawal' ? v : -v);
     }, 0);

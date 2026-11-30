@@ -52,6 +52,12 @@ export interface Account {
   allows_deferred_payment?: boolean;
   /** Tiene subcuentas: agrupa y no recibe movimientos. */
   isGroup?: boolean;
+  /**
+   * Los conteos de antes de esto no verifican el saldo de hoy: la billetera
+   * recibió los movimientos de otra, o el espacio se vació o se restauró.
+   * Lo pone la base (DB/054).
+   */
+  arqueos_validos_desde?: string | null;
   color: string;
   icon: string;
   created_at: string;
@@ -169,6 +175,10 @@ export interface Person {
 /**
  * Arqueo: alguien contó lo que hay de verdad en una billetera y lo registró.
  * NO modifica el saldo inicial — es un hecho con fecha, no una corrección.
+ *
+ * Se compara contra todo lo que tiene fecha hasta el DÍA del conteo,
+ * inclusive (DB/053). Sólo se escribe por funciones de la base: desde la app
+ * un arqueo se lee, nunca se edita.
  */
 export interface Reconciliation {
   id: string;
@@ -176,19 +186,32 @@ export interface Reconciliation {
   user_id: string;
   counted_at: string;
   counted_amount: number;
-  /** Foto de lo que la app calculaba ese día. No se recalcula nunca. */
+  /** Foto de lo que la app calculaba al contar. No se recalcula nunca. */
   expected_amount: number;
   status: 'matched' | 'pending' | 'resolved';
   /**
    * Cómo se cerró la diferencia.
    *
-   * 'superseded' es distinto de los otros dos: no se explicó ni se ajustó nada,
-   * simplemente alguien volvió a contar y ese conteo lo reemplazó. En el
-   * historial no es lo mismo que "alguien lo revisó".
+   * - 'corrected': alguien cargó o corrigió lo que faltaba y ya cuadra.
+   * - 'explained': se dejó constancia del motivo; el saldo no cambió.
+   * - 'adjusted': se asentó un ajuste por la diferencia.
+   * - 'superseded': nadie la resolvió; otro conteo la reemplazó. En el
+   *   historial no es lo mismo que "alguien lo revisó".
    */
-  resolution: 'adjusted' | 'explained' | 'superseded' | null;
+  resolution: 'corrected' | 'explained' | 'adjusted' | 'superseded' | null;
   adjustment_transaction_id: string | null;
+  /** Lo que se escribió al contar. */
   note: string | null;
+  /** Por qué no cuadraba: obligatorio al dejar constancia y al ajustar. */
+  resolution_note?: string | null;
+  /**
+   * El esperado para el día del conteo, recalculado al resolver. Lo que se
+   * cerró es `counted_amount` menos esto, no menos la foto: entre contar y
+   * resolver se puede haber cargado lo que faltaba.
+   */
+  resolved_expected_amount?: number | null;
+  resolved_by?: string | null;
+  resolved_at?: string | null;
   created_at: string;
 }
 
@@ -279,6 +302,16 @@ export interface Transaction {
    * cada pata pesa en su billetera por el signo de su monto.
    */
   destination_account_id: string | null;
+  /**
+   * Sólo en un ajuste por arqueo: el arqueo que lo asentó (DB/053).
+   *
+   * Un ajuste mueve la caja —el saldo pasa a ser lo contado— pero NO es
+   * resultado: corrige una carga, no es una venta ni un gasto. En noviembre
+   * de 2026 los ajustes inflaban el resultado de Samurai de $7M a $25M. Lo
+   * pone la base y nadie más: si la app pudiera, cualquiera escondería un
+   * gasto. Ver `afectaResultado`.
+   */
+  reconciliation_id?: string | null;
   description: string;
   status: 'draft' | 'warning' | 'reviewed';
   /**

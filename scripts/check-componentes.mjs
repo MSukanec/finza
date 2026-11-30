@@ -460,6 +460,63 @@ const registrar = (nombre, ok, detalle = '') => casos.push({ nombre, ok, detalle
   );
 }
 
+// ------------------------------------------- Arqueos y resultado (DB/053)
+//
+// Revisión punta a punta del 2026-11-30. Cada regla es algo que estuvo mal.
+{
+  const { default: fs } = await import('node:fs');
+  const leer = (ruta) => fs.readFileSync(ruta, 'utf8');
+  const recorrer = (dir, out = []) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const ruta = `${dir}/${e.name}`;
+      if (e.isDirectory()) recorrer(ruta, out);
+      else if (/\.tsx?$/.test(e.name)) out.push(ruta);
+    }
+    return out;
+  };
+  const fuentes = recorrer('src');
+
+  // 1. Un ajuste por arqueo no es resultado. Cada pantalla que suma ingresos o
+  //    egresos tenía su propio filtro por tipo, y ninguno lo excluía: en
+  //    noviembre el resultado de Samurai decía $25M en vez de $7M.
+  const sumanResultado = [
+    'src/features/dashboard/components/kpi-grid.tsx',
+    'src/features/dashboard/components/top-categories.tsx',
+    'src/features/reports/use-report-data.ts',
+    'src/features/budgets/views/budgets-view.tsx',
+  ];
+  const sinFiltro = sumanResultado.filter((f) => !leer(f).includes('afectaResultado('));
+  registrar('Todo lo que suma resultado pasa por afectaResultado (los ajustes no son venta ni gasto)',
+    sinFiltro.length === 0, sinFiltro.join(', '));
+
+  // 2. La plata se mueve por DÍA, no por hora: un pago con "Se paga hoy" no
+  //    contaba a las 11:30 y sí a las 12:30. Nada compara una fecha de pago
+  //    contra el reloj; se usa diaDe() de lib/dias.
+  const porHora = fuentes.filter((f) =>
+    leer(f).split('\n').some((l) => /settles_at/.test(l) && /(Date\.now\(\)|\bahora\b|\bnow\b)/.test(l) && !/diaDe\(|hoy\(/.test(l))
+  );
+  registrar('Ninguna fecha de pago se compara contra la hora (se compara el día)',
+    porHora.length === 0, porHora.join(', '));
+
+  // 3. Un arqueo no se escribe desde la app: lo contado y lo esperado son
+  //    hechos, y cerrarlo crea el ajuste en la misma transacción (DB/053).
+  const directo = fuentes.filter((f) => /from\('wallet_reconciliations'\)\s*\.(insert|update|upsert|delete)\(/.test(leer(f)));
+  registrar('Nadie escribe wallet_reconciliations directo: va por record_reconciliation y resolver_arqueo',
+    directo.length === 0, directo.join(', '));
+
+  // 4. "Resolver" abría un conteo nuevo y la diferencia no se podía cerrar
+  //    nunca: Ariel contó siete veces la misma plata. El formulario se abre en
+  //    el pendiente de la billetera.
+  const form = leer('src/features/accounts/components/reconciliation-form.tsx');
+  registrar('El arqueo se abre en la diferencia pendiente, no en un conteo nuevo',
+    /pendienteDe\(/.test(form) && /resolveReconciliation\(/.test(form));
+
+  // 5. El enlace "buscar lo que falta" filtra por billetera: antes la lista
+  //    ignoraba el parámetro y mostraba todo.
+  registrar('La lista de movimientos entiende ?wallet=',
+    /searchParams\.get\('wallet'\)/.test(leer('src/features/transactions/views/transactions-view.tsx')));
+}
+
 let fallas = 0;
 for (const c of casos) {
   if (c.ok) console.log(`OK   ${c.nombre}`);

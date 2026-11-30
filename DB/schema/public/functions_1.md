@@ -1,9 +1,9 @@
 # Database Schema (Auto-generated)
-> Generated: 2026-11-12T17:52:18.578Z
+> Generated: 2026-11-30T23:33:11.272Z
 > Source: Supabase PostgreSQL (read-only introspection)
 > ⚠️ This file is auto-generated. Do NOT edit manually.
 
-## [PUBLIC] Functions (chunk 1: activity_authors — handle_new_user)
+## [PUBLIC] Functions (chunk 1: activity_authors — espacio_del_archivo)
 
 ### `activity_authors(ws uuid)` 🔐
 
@@ -243,17 +243,30 @@ BEGIN
             RAISE EXCEPTION 'La billetera "%" agrupa subcuentas y no recibe movimientos: elegí una de sus cajas', v_dest.name;
         END IF;
 
+        -- Nadie cuenta ninguna de las dos mientras se fusionan.
+        PERFORM pg_advisory_xact_lock(hashtextextended('arqueo:' || billetera::text, 0));
+        PERFORM pg_advisory_xact_lock(hashtextextended('arqueo:' || reemplazo::text, 0));
+
         UPDATE public.transactions SET wallet_id = reemplazo WHERE wallet_id = billetera;
         -- Lo que recibía por transferencia lo recibe ahora la que la reemplaza
         -- (DB/051). Si la transferencia era entre las dos, queda de una
         -- billetera a sí misma: no mueve plata, igual que antes de fusionarlas.
         UPDATE public.transactions SET destination_wallet_id = reemplazo WHERE destination_wallet_id = billetera;
+
+        -- DB/054: las diferencias abiertas de las dos se cierran como
+        -- reemplazadas. Ninguna sigue teniendo sentido contra la suma.
+        UPDATE public.wallet_reconciliations
+           SET status = 'resolved', resolution = 'superseded',
+               resolved_by = public.current_user_id(), resolved_at = now()
+         WHERE wallet_id IN (billetera, reemplazo) AND status = 'pending' AND deleted_at IS NULL;
         UPDATE public.wallet_reconciliations SET wallet_id = reemplazo WHERE wallet_id = billetera;
         UPDATE public.import_rules SET wallet_id = reemplazo WHERE wallet_id = billetera;
 
-        -- La plata que había antes del primer movimiento sigue existiendo.
+        -- La plata que había antes del primer movimiento sigue existiendo. Y
+        -- lo que se contó antes ya no verifica este saldo, que es otro.
         UPDATE public.wallets
-           SET initial_balance = initial_balance + v_w.initial_balance
+           SET initial_balance = initial_balance + v_w.initial_balance,
+               arqueos_validos_desde = now()
          WHERE id = reemplazo;
     END IF;
 
@@ -448,6 +461,62 @@ $function$
 ```
 </details>
 
+### `check_ajuste_de_arqueo()`
+
+- **Returns**: trigger
+- **Kind**: function | VOLATILE | SECURITY INVOKER
+
+<details><summary>Source</summary>
+
+```sql
+CREATE OR REPLACE FUNCTION public.check_ajuste_de_arqueo()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+BEGIN
+    IF current_user NOT IN ('authenticated', 'anon') THEN
+        RETURN COALESCE(NEW, OLD);
+    END IF;
+
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.reconciliation_id IS NOT NULL THEN
+            RAISE EXCEPTION 'Un ajuste por arqueo sólo lo asienta el arqueo';
+        END IF;
+        RETURN NEW;
+    END IF;
+
+    IF TG_OP = 'DELETE' THEN
+        IF OLD.reconciliation_id IS NOT NULL THEN
+            RAISE EXCEPTION 'Un ajuste por arqueo no se borra: si estaba mal, volvé a contar y ajustá de nuevo';
+        END IF;
+        RETURN OLD;
+    END IF;
+
+    IF NEW.reconciliation_id IS DISTINCT FROM OLD.reconciliation_id THEN
+        RAISE EXCEPTION 'No se puede cambiar de qué arqueo es un ajuste';
+    END IF;
+
+    -- Lo que se puede tocar de un ajuste es lo que no cambia ni la plata ni
+    -- qué es: la descripción, el comprobante, la marca de revisión.
+    IF OLD.reconciliation_id IS NOT NULL AND (
+           NEW.amount, NEW.type, NEW.wallet_id, NEW.destination_wallet_id, NEW.currency_code,
+           NEW.exchange_rate, NEW.date, NEW.settles_at, NEW.deleted_at, NEW.category_id,
+           NEW.partner_id, NEW.workspace_id, NEW.user_id
+       ) IS DISTINCT FROM (
+           OLD.amount, OLD.type, OLD.wallet_id, OLD.destination_wallet_id, OLD.currency_code,
+           OLD.exchange_rate, OLD.date, OLD.settles_at, OLD.deleted_at, OLD.category_id,
+           OLD.partner_id, OLD.workspace_id, OLD.user_id
+       ) THEN
+        RAISE EXCEPTION 'Un ajuste por arqueo no se edita: si estaba mal, volvé a contar y ajustá de nuevo';
+    END IF;
+
+    RETURN NEW;
+END;
+$function$
+```
+</details>
+
 ### `check_destino_de_transferencia()` 🔐
 
 - **Returns**: trigger
@@ -552,10 +621,10 @@ $function$
 ```
 </details>
 
-### `clone_workspace(source_ws uuid, new_name text)`
+### `clone_workspace(source_ws uuid, new_name text)` 🔐
 
 - **Returns**: uuid
-- **Kind**: function | VOLATILE | SECURITY INVOKER
+- **Kind**: function | VOLATILE | SECURITY DEFINER
 
 <details><summary>Source</summary>
 
@@ -563,6 +632,7 @@ $function$
 CREATE OR REPLACE FUNCTION public.clone_workspace(source_ws uuid, new_name text)
  RETURNS uuid
  LANGUAGE plpgsql
+ SECURITY DEFINER
  SET search_path TO 'public', 'pg_temp'
 AS $function$
 DECLARE
@@ -590,34 +660,60 @@ BEGIN
     CREATE TEMP TABLE _tmap ON COMMIT DROP AS
         SELECT id AS old_id, gen_random_uuid() AS new_id
         FROM public.transactions WHERE workspace_id = source_ws;
+    CREATE TEMP TABLE _rmap ON COMMIT DROP AS
+        SELECT id AS old_id, gen_random_uuid() AS new_id
+        FROM public.wallet_reconciliations WHERE workspace_id = source_ws;
 
-    INSERT INTO public.category_groups (id, user_id, name, is_system, workspace_id)
-        SELECT m.new_id, v_user, g.name, g.is_system, v_new
+    INSERT INTO public.category_groups (id, user_id, name, is_system, workspace_id, deleted_at)
+        SELECT m.new_id, v_user, g.name, g.is_system, v_new, g.deleted_at
         FROM public.category_groups g JOIN _gmap m ON m.old_id = g.id;
 
-    INSERT INTO public.categories (id, user_id, name, type, group_name, group_id, is_recurring, workspace_id)
+    INSERT INTO public.categories (id, user_id, name, type, group_name, group_id, is_recurring, workspace_id, deleted_at)
         SELECT cm.new_id, v_user, c.name, c.type, c.group_name,
-               COALESCE(gm.new_id, c.group_id), c.is_recurring, v_new
+               COALESCE(gm.new_id, c.group_id), c.is_recurring, v_new, c.deleted_at
         FROM public.categories c
         JOIN _cmap cm ON cm.old_id = c.id
         LEFT JOIN _gmap gm ON gm.old_id = c.group_id;
 
-    INSERT INTO public.wallets (id, user_id, name, type, currency_code, bank_name, initial_balance, workspace_id)
-        SELECT wm.new_id, v_user, w.name, w.type, w.currency_code, w.bank_name, w.initial_balance, v_new
+    -- Primero sin madre y después se cuelgan: `check_wallet_depth` mira que la
+    -- madre exista, y en un solo INSERT puede no existir todavía.
+    INSERT INTO public.wallets
+        (id, user_id, name, type, currency_code, bank_name, initial_balance, workspace_id,
+         is_default, allows_deferred_payment, arqueos_validos_desde, deleted_at)
+        SELECT wm.new_id, v_user, w.name, w.type, w.currency_code, w.bank_name, w.initial_balance, v_new,
+               w.is_default, w.allows_deferred_payment, w.arqueos_validos_desde, w.deleted_at
         FROM public.wallets w JOIN _wmap wm ON wm.old_id = w.id;
+    UPDATE public.wallets nw
+       SET parent_id = pm.new_id
+      FROM public.wallets ow
+      JOIN _wmap wm ON wm.old_id = ow.id
+      JOIN _wmap pm ON pm.old_id = ow.parent_id
+     WHERE nw.id = wm.new_id;
+
+    -- Los arqueos, antes que los movimientos: el ajuste apunta a su arqueo.
+    INSERT INTO public.wallet_reconciliations
+        (id, workspace_id, wallet_id, user_id, counted_at, counted_amount, expected_amount, status,
+         resolution, note, resolution_note, resolved_expected_amount, resolved_by, resolved_at, deleted_at)
+        SELECT rm.new_id, v_new, wm.new_id, v_user, r.counted_at, r.counted_amount, r.expected_amount, r.status,
+               r.resolution, r.note, r.resolution_note, r.resolved_expected_amount,
+               CASE WHEN r.resolved_by IS NULL THEN NULL ELSE v_user END, r.resolved_at, r.deleted_at
+        FROM public.wallet_reconciliations r
+        JOIN _rmap rm ON rm.old_id = r.id
+        JOIN _wmap wm ON wm.old_id = r.wallet_id;
 
     INSERT INTO public.transactions
         (id, user_id, wallet_id, destination_wallet_id, category_id, type, amount, currency_code, exchange_rate,
-         description, date, related_transaction_id, invoiced_at, import_batch, deleted_at,
-         is_checkpoint, period_month, workspace_id)
+         description, date, settles_at, reference, status, related_transaction_id, invoiced_at, import_batch,
+         deleted_at, is_checkpoint, period_month, workspace_id, reconciliation_id)
         SELECT tm.new_id, v_user, wm.new_id, wd.new_id, cm.new_id, t.type, t.amount, t.currency_code, t.exchange_rate,
-               t.description, t.date, NULL, t.invoiced_at, t.import_batch, t.deleted_at,
-               t.is_checkpoint, t.period_month, v_new
+               t.description, t.date, t.settles_at, t.reference, t.status, NULL, t.invoiced_at, t.import_batch,
+               t.deleted_at, t.is_checkpoint, t.period_month, v_new, rm.new_id
         FROM public.transactions t
         JOIN _tmap tm ON tm.old_id = t.id
         LEFT JOIN _wmap wm ON wm.old_id = t.wallet_id
         LEFT JOIN _wmap wd ON wd.old_id = t.destination_wallet_id
-        LEFT JOIN _cmap cm ON cm.old_id = t.category_id;
+        LEFT JOIN _cmap cm ON cm.old_id = t.category_id
+        LEFT JOIN _rmap rm ON rm.old_id = t.reconciliation_id;
 
     UPDATE public.transactions nt
         SET related_transaction_id = tmr.new_id
@@ -625,6 +721,13 @@ BEGIN
         JOIN _tmap tm  ON tm.old_id = ot.id
         JOIN _tmap tmr ON tmr.old_id = ot.related_transaction_id
         WHERE nt.id = tm.new_id AND ot.related_transaction_id IS NOT NULL;
+
+    UPDATE public.wallet_reconciliations nr
+        SET adjustment_transaction_id = tm.new_id
+        FROM public.wallet_reconciliations orr
+        JOIN _rmap rm ON rm.old_id = orr.id
+        JOIN _tmap tm ON tm.old_id = orr.adjustment_transaction_id
+        WHERE nr.id = rm.new_id;
 
     INSERT INTO public.debts (id, user_id, category_id, total_amount, currency_code, description, workspace_id)
         SELECT gen_random_uuid(), v_user, cm.new_id, d.total_amount, d.currency_code, d.description, v_new
@@ -702,6 +805,24 @@ AS $function$ SELECT id FROM public.users WHERE auth_id = auth.uid() $function$
 ```
 </details>
 
+### `dia_local(ts timestamp with time zone)`
+
+- **Returns**: date
+- **Kind**: function | IMMUTABLE | SECURITY INVOKER
+
+<details><summary>Source</summary>
+
+```sql
+CREATE OR REPLACE FUNCTION public.dia_local(ts timestamp with time zone)
+ RETURNS date
+ LANGUAGE sql
+ IMMUTABLE PARALLEL SAFE
+AS $function$
+    SELECT (pg_catalog.timezone('America/Argentina/Buenos_Aires', ts))::date
+$function$
+```
+</details>
+
 ### `entity_label(tabla text)`
 
 - **Returns**: text
@@ -751,71 +872,6 @@ AS $function$
         WHEN split_part(ruta, '/', 1) ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
         THEN split_part(ruta, '/', 1)::uuid
     END
-$function$
-```
-</details>
-
-### `espacio_del_canal(canal text)`
-
-- **Returns**: uuid
-- **Kind**: function | IMMUTABLE | SECURITY INVOKER
-
-<details><summary>Source</summary>
-
-```sql
-CREATE OR REPLACE FUNCTION public.espacio_del_canal(canal text)
- RETURNS uuid
- LANGUAGE sql
- IMMUTABLE
- SET search_path TO 'public', 'pg_temp'
-AS $function$
-    SELECT CASE
-        WHEN canal ~ '^presencia:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-        THEN substring(canal from 11)::uuid
-    END
-$function$
-```
-</details>
-
-### `handle_new_user()` 🔐
-
-- **Returns**: trigger
-- **Kind**: function | VOLATILE | SECURITY DEFINER
-
-<details><summary>Source</summary>
-
-```sql
-CREATE OR REPLACE FUNCTION public.handle_new_user()
- RETURNS trigger
- LANGUAGE plpgsql
- SECURITY DEFINER
- SET search_path TO 'public', 'pg_temp'
-AS $function$
-DECLARE
-    v_user uuid;
-BEGIN
-    INSERT INTO public.users (auth_id, email, full_name, avatar_url)
-    VALUES (
-        NEW.id,
-        NEW.email,
-        NEW.raw_user_meta_data->>'full_name',
-        public.avatar_de_metadata(NEW.raw_user_meta_data)
-    )
-    RETURNING id INTO v_user;
-
-    -- Invitaciones pendientes dirigidas a este email
-    INSERT INTO public.workspace_members (workspace_id, user_id, role)
-    SELECT i.workspace_id, v_user, i.role
-      FROM public.workspace_invitations i
-     WHERE lower(i.email) = lower(NEW.email) AND i.accepted_at IS NULL
-    ON CONFLICT (workspace_id, user_id) DO NOTHING;
-
-    UPDATE public.workspace_invitations
-       SET accepted_at = now()
-     WHERE lower(email) = lower(NEW.email) AND accepted_at IS NULL;
-
-    RETURN NEW;
-END;
 $function$
 ```
 </details>

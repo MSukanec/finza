@@ -1,7 +1,7 @@
 'use client';
 
 import { useFinanceStore } from '@/stores/finance-store';
-import { formatMoney } from '@/lib/money';
+import { formatMoney, afectaResultado } from '@/lib/money';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Progress } from '@/components/ui/progress';
 import { Button } from '@/components/ui/button';
@@ -39,7 +39,8 @@ export function BudgetsView() {
     const startOfWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     startOfWeek.setDate(startOfWeek.getDate() - ((startOfWeek.getDay() + 6) % 7));
 
-    const expenses = transactions.filter((t) => t.type === 'expense');
+    // Un ajuste por arqueo no consume presupuesto: no es un gasto.
+    const expenses = transactions.filter((t) => t.type === 'expense' && afectaResultado(t));
 
     return budgets.map((budget) => {
       const from = budget.period === 'weekly' ? startOfWeek : startOfMonth;

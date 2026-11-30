@@ -4,6 +4,7 @@ import { useMemo } from 'react';
 import { useFinanceStore } from '@/stores/finance-store';
 import { EXCHANGE_RATES } from '@/lib/mock-data';
 import { parseLocalDate } from '@/lib/utils';
+import { afectaResultado } from '@/lib/money';
 import type { Transaction } from '@/lib/types';
 
 export type Grain = 'day' | 'week' | 'month' | 'quarter' | 'year';
@@ -136,7 +137,8 @@ export function useReportData(filters: ReportFilters, window: [number, number] |
 
     // ---- filtrado ----
     const filtered = transactions.filter((t: Transaction) => {
-      if (t.type !== 'income' && t.type !== 'expense') return false;
+      // Sin aportes, retiros, transferencias ni ajustes por arqueo: no son resultado.
+      if (!afectaResultado(t)) return false;
       const d = parseLocalDate(t.date);
       if (filters.from && d < filters.from) return false;
       if (filters.to && d > filters.to) return false;
