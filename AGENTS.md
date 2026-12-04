@@ -4,6 +4,43 @@
 This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` before writing any code. Heed deprecation notices.
 <!-- END:nextjs-agent-rules -->
 
+# Cierre de cada pedido y de la sesión
+
+Pedido por Mati el 2026-12-04, tomado de las reglas de Seencel
+(`.agent/rules/entry.md` y `rules.md §9`) y adaptado a este repo.
+
+**Al terminar cada pedido** que cambió algo, y después de correr sus
+chequeos (los `check:*` que correspondan, `tsc`, el build si tocó pantallas):
+
+1. **Commit sin esperar a que lo pidan**, y decir el hash. No dejar trabajo
+   terminado sin commitear ni juntar varios pedidos en uno. Si Mati pide
+   "commiteá todo", entra todo lo pendiente.
+2. Mirar `git status` al final: tiene que quedar limpio o explicado.
+3. **El push, sólo cuando Mati lo pide.** Se trabaja directo sobre `main`
+   (historial lineal, sin ramas de trabajo).
+4. Una regla nueva o cambiada queda escrita acá en el mismo pedido: una sesión
+   nueva sólo sabe lo que está escrito.
+
+**Al cerrar la sesión** (cuando Mati lo pide, o al final de un bloque largo):
+
+1. Los chequeos que falten, corridos. Lo que no se pudo probar se dice: "no
+   lo vi en el navegador" no es lo mismo que "anda".
+2. **`PENDIENTES.md` al día**: sacar lo terminado y anotar lo que quedó
+   abierto (decisiones de datos, SQL sin correr, bloqueos) como acciones
+   cortas. Ordena lo que falta, no guarda historia: la historia es Git. La
+   prueba: ¿una sesión nueva distinguiría lo terminado de lo pendiente?
+3. Commit de todo y, si Mati lo pidió, push. `git status` limpio.
+4. **El mensaje de cierre dice** qué se hizo (con los hashes), qué falta, y
+   hasta cuatro cosas para mirar en la app. La prueba de Mati no es un
+   pendiente: va en el mensaje, no en `PENDIENTES.md`. Lo que toca plata se
+   prueba con un chequeo, no a ojo.
+5. **"Lo que no preguntaste"**: de una a tres cosas que aparecieron en el
+   camino y nadie pidió (código duplicado, reglas que no se cumplen, riesgos),
+   con su gravedad y dónde están. Encontrarlas no es arreglarlas: se dicen, y
+   las que valga la pena seguir van a `PENDIENTES.md`.
+
+Al retomar, leer `PENDIENTES.md` antes de elegir qué sigue.
+
 # Base de datos
 
 Acceso directo a Supabase (rol `postgres`, ignora RLS, permite DDL) vía `DATABASE_URL` de `.env.local`:
