@@ -5,6 +5,8 @@ import { useFinanceStore } from '@/stores/finance-store';
 import { EXCHANGE_RATES } from '@/lib/mock-data';
 import { parseLocalDate } from '@/lib/utils';
 import { afectaResultado } from '@/lib/money';
+import { hoy, sumarDias, type Dia } from '@/lib/dias';
+import { puenteDeCaja, type Puente } from '@/lib/puente';
 import type { Transaction } from '@/lib/types';
 
 export type Grain = 'day' | 'week' | 'month' | 'quarter' | 'year';
@@ -108,6 +110,24 @@ export interface Slice {
 }
 
 /**
+ * De la ganancia a la caja, o por qué no se puede mostrar.
+ *
+ * Con un grupo elegido no hay caja contra la cual comparar (la plata no se
+ * separa por grupo de gastos), y con billeteras en varias monedas habría que
+ * convertir con cotizaciones que la app no tiene. En los dos casos se dice
+ * por qué, en vez de mostrar un número inventado.
+ */
+export type PuenteDelReporte =
+  | ({ estado: 'listo' } & Puente)
+  | { estado: 'con-grupo' }
+  | { estado: 'varias-monedas'; monedas: string[] }
+  | { estado: 'sin-datos' };
+
+/** 'YYYY-MM-DD' de una fecha local: los cubos y los filtros son fechas locales. */
+const diaLocal = (d: Date): Dia =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+/**
  * Todo lo que la página de Reportes necesita, derivado de un único juego de
  * filtros. Cada gráfico consume una parte de esto, así que todos muestran
  * siempre el mismo recorte.
@@ -124,10 +144,31 @@ export function useReportData(filters: ReportFilters, window: [number, number] |
   const currencies = useFinanceStore((s) => s.currencies);
   const primaryCurrencyId = useFinanceStore((s) => s.primaryCurrencyId);
 
-  const currency = currencies.find((c) => c.id === primaryCurrencyId) || currencies[0];
-
   return useMemo(() => {
+    // ---- alcance ----
+    // Una billetera que agrupa no tiene movimientos propios: elegir "Efectivo"
+    // en el filtro dejaba el reporte vacío. Ahora incluye a sus cajas, igual
+    // que su saldo.
+    const enAlcance =
+      filters.walletId === 'all'
+        ? null
+        : new Set([filters.walletId, ...accounts.filter((a) => a.parent_id === filters.walletId).map((a) => a.id)]);
+    const cuentasDelAlcance = enAlcance ? accounts.filter((a) => enAlcance.has(a.id)) : accounts;
+
+    // Con una sola moneda no se convierte nada: se muestra en esa moneda. Las
+    // cotizaciones de `mock-data` son de prueba, y elegir una billetera en
+    // dólares mostraba sus gastos pasados a pesos a $1.150. Con varias monedas
+    // (todas las billeteras de un espacio mixto) se sigue convirtiendo como
+    // antes, hasta que haya cotizaciones reales.
+    const monedas = [...new Set(cuentasDelAlcance.map((a) => a.currency_id))];
+    const unica = monedas.length === 1 ? monedas[0] : null;
+    const currency =
+      (unica && currencies.find((c) => c.id === unica)) ||
+      currencies.find((c) => c.id === primaryCurrencyId) ||
+      currencies[0];
+
     const toPrimary = (amount: number, currencyId: string) => {
+      if (unica) return amount;
       const rate = EXCHANGE_RATES[currencyId] || 1;
       const primaryRate = EXCHANGE_RATES[primaryCurrencyId] || 1;
       return (amount * rate) / primaryRate;
@@ -136,13 +177,17 @@ export function useReportData(filters: ReportFilters, window: [number, number] |
     const categoryById = new Map(categories.map((c) => [c.id, c]));
 
     // ---- filtrado ----
-    const filtered = transactions.filter((t: Transaction) => {
-      // Sin aportes, retiros, transferencias ni ajustes por arqueo: no son resultado.
-      if (!afectaResultado(t)) return false;
+    const enRango = (t: Transaction) => {
       const d = parseLocalDate(t.date);
       if (filters.from && d < filters.from) return false;
       if (filters.to && d > filters.to) return false;
-      if (filters.walletId !== 'all' && t.account_id !== filters.walletId) return false;
+      return true;
+    };
+    const filtered = transactions.filter((t: Transaction) => {
+      // Sin aportes, retiros, transferencias ni ajustes por arqueo: no son resultado.
+      if (!afectaResultado(t)) return false;
+      if (!enRango(t)) return false;
+      if (enAlcance && !enAlcance.has(t.account_id)) return false;
       if (filters.groupId !== 'all') {
         const cat = t.category_id ? categoryById.get(t.category_id) : undefined;
         if (cat?.group_id !== filters.groupId) return false;
@@ -292,6 +337,41 @@ export function useReportData(filters: ReportFilters, window: [number, number] |
     const net = totalIncome - totalExpense;
     const periods = visible.length || 1;
 
+    // ---- el período de verdad ----
+    // Lo que cubren los indicadores: el rango elegido recortado por el lapso.
+    // Evolución decía "1 de enero de 2026 — 1 de enero de 2027" para un año
+    // que terminaba hoy: mostraba dónde EMPIEZA el último cubo del eje, que
+    // llega a enero por los cheques que vencen entonces.
+    let periodo: { desde: Dia; hasta: Dia } | null = null;
+    if (desde && hasta) {
+      const inicio = diaLocal(desde);
+      const fin = sumarDias(diaLocal(hasta), -1);
+      const d = filters.from && diaLocal(filters.from) > inicio ? diaLocal(filters.from) : inicio;
+      const h = filters.to && diaLocal(filters.to) < fin ? diaLocal(filters.to) : fin;
+      if (d <= h) periodo = { desde: d, hasta: h };
+    }
+
+    // ---- de la ganancia a la caja ----
+    // El hecho cae en el período con el MISMO filtro que el indicador, así la
+    // línea "Resultado" del puente es el número de arriba y no uno parecido.
+    let puente: PuenteDelReporte;
+    if (filters.groupId !== 'all') puente = { estado: 'con-grupo' };
+    else if (!unica) puente = { estado: 'varias-monedas', monedas };
+    else {
+      const p = periodo
+        ? puenteDeCaja({
+            cuentas: accounts,
+            movimientos: transactions,
+            alcance: filters.walletId,
+            desde: periodo.desde,
+            hasta: periodo.hasta,
+            hoy: hoy(),
+            enPeriodo: (t) => enRango(t as Transaction) && enLapso(t as Transaction),
+          })
+        : null;
+      puente = p ? { estado: 'listo', ...p } : { estado: 'sin-datos' };
+    }
+
     return {
       currency,
       /** Todos los períodos del rango: los usa Evolución para elegir el lapso. */
@@ -312,10 +392,11 @@ export function useReportData(filters: ReportFilters, window: [number, number] |
       avgExpense: totalExpense / periods,
       // Cuánto de cada peso que entra queda. Sin ingresos no es 0: es indefinido.
       savingsRate: totalIncome > 0 ? (net / totalIncome) * 100 : null,
-      rangeLabel:
-        visible.length > 0
-          ? `${fullDate(visible[0].date)} — ${fullDate(visible[visible.length - 1].date)}`
-          : '',
+      periodo,
+      rangeLabel: periodo
+        ? `${fullDate(parseLocalDate(periodo.desde))} — ${fullDate(parseLocalDate(periodo.hasta))}`
+        : '',
+      puente,
     };
-  }, [transactions, categories, accounts, currency, primaryCurrencyId, filters, window]);
+  }, [transactions, categories, accounts, currencies, primaryCurrencyId, filters, window]);
 }

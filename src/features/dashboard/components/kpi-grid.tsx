@@ -2,10 +2,10 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { useFinanceStore } from '@/stores/finance-store';
-import { saldoTotal } from '@/lib/cuentas';
+import { totalesPorMoneda } from '@/lib/cuentas';
+import { comprometido } from '@/lib/saldos';
 import { EXCHANGE_RATES } from '@/lib/mock-data';
 import { formatMoney, afectaResultado } from '@/lib/money';
-import { diaDe, hoy, sumarDias } from '@/lib/dias';
 import { parseLocalDate, cn } from '@/lib/utils';
 import { Eye, EyeOff, TrendingDown, TrendingUp, Wallet, Scale } from 'lucide-react';
 import { Kpi } from '@/components/ui/panel';
@@ -51,9 +51,13 @@ export function KpiGrid() {
       return (amount * rate) / primaryRate;
     };
 
-    // Sólo las raíces: el saldo de una billetera que agrupa ya incluye a sus
-    // subcuentas, así que sumar la lista entera contaba el efectivo dos veces.
-    const balance = saldoTotal(accounts, toPrimary);
+    // La plata, por moneda y sin convertir: las cotizaciones de `mock-data`
+    // son de prueba, y sumar dólares con ellas inventaba un número. Arriba va
+    // la moneda principal; las otras se nombran al lado. Es la misma cuenta
+    // que Billeteras (`totalesPorMoneda`), así las dos pantallas dicen lo mismo.
+    const totales = totalesPorMoneda(accounts);
+    const principal = totales.find((t) => t.moneda === primaryCurrencyId) ?? totales[0] ?? null;
+    const otras = totales.filter((t) => t !== principal);
 
     const now = new Date();
     const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
@@ -78,25 +82,21 @@ export function KpiGrid() {
       }
     }
 
-    // Lo que ya está comprometido y sale en el próximo mes: cheques y pagos a
-    // plazo. Es plata que sigue en la billetera pero ya no es tuya. Por día,
-    // igual que el saldo (DB/053): lo que se paga hoy ya está descontado.
-    const hoyDia = hoy(now);
-    const en30Dia = sumarDias(hoyDia, 30);
-    const en30 = transactions.reduce((s, t) => {
-      if (!t.settles_at) return s;
-      const dia = diaDe(t.settles_at);
-      if (dia <= hoyDia || dia > en30Dia) return s;
-      const v = toPrimary(t.amount, t.currency_id);
-      return s + (t.type === 'expense' || t.type === 'withdrawal' ? v : -v);
-    }, 0);
+    // Lo que ya está comprometido: cheques y pagos a fecha. Es plata que sigue
+    // en la billetera pero ya tiene destino. Antes acá se contaban sólo los
+    // próximos 30 días, y Billeteras habría dicho otro número para lo mismo:
+    // ahora es una sola cuenta (`comprometido`), todo lo que falta salir.
+    const pendiente = principal
+      ? (comprometido(accounts, transactions).find((c) => c.moneda === principal.moneda)?.total ?? 0)
+      : 0;
 
     const delta = (curr: number, prev: number) =>
       prev > 0 ? ((curr - prev) / prev) * 100 : null;
 
     return {
-      balance,
-      comprometido: en30,
+      principal,
+      otras,
+      comprometido: pendiente,
       income,
       expense,
       net: income - expense,
@@ -108,17 +108,22 @@ export function KpiGrid() {
 
   const mask = (v: string) => (hidden ? '•'.repeat(Math.min(v.length, 10)) : v);
 
+  const monedaDe = (id: string) => currencies.find((c) => c.id === id) ?? currency;
+  const monedaPrincipal = stats.principal ? monedaDe(stats.principal.moneda) : currency;
+  const aclaraciones = [
+    stats.otras.length > 0 && `y ${stats.otras.map((o) => formatMoney(o.total, monedaDe(o.moneda))).join(' y ')}`,
+    stats.comprometido > 0 && `${formatMoney(stats.comprometido, monedaPrincipal)} ya comprometidos`,
+  ].filter(Boolean);
+
   return (
     <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
       <Kpi
         icon={Wallet}
-        label="Balance total"
-        value={mask(formatMoney(stats.balance, currency))}
-        hint={
-          stats.comprometido > 0
-            ? `Menos ${formatMoney(stats.comprometido, currency)} ya comprometidos`
-            : 'Suma de todas tus billeteras'
-        }
+        label="Plata disponible"
+        value={mask(formatMoney(stats.principal?.total ?? 0, monedaPrincipal))}
+        // Con los saldos ocultos, la aclaración tampoco dice montos: antes el
+        // número de arriba se tapaba y el de lo comprometido quedaba a la vista.
+        hint={hidden || aclaraciones.length === 0 ? 'Lo que hay hoy en las billeteras' : aclaraciones.join(' · ')}
         action={
           <button
             type="button"

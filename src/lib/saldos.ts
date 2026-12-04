@@ -1,6 +1,7 @@
 import type { Account, Transaction } from '@/lib/types';
 import { signoEnCaja } from '@/lib/money';
 import { diaDe, hoy, type Dia } from '@/lib/dias';
+import { ordenDeMoneda } from '@/lib/cuentas';
 
 /**
  * El saldo de cada billetera al cierre de un día: saldo inicial más lo que se
@@ -79,6 +80,65 @@ export function withBalances(
       committed: (a.committed ?? 0) + sub.reduce((s, h) => s + (h.committed ?? 0), 0),
     };
   });
+}
+
+/** Lo comprometido en una moneda, y en qué mes sale cada parte. */
+export interface Comprometido {
+  moneda: string;
+  /** Positivo: va a salir. Negativo: hay más por cobrar que por pagar. */
+  total: number;
+  /** Por mes ('YYYY-MM') del día en que se mueve la plata, en orden. */
+  porMes: { mes: string; monto: number }[];
+}
+
+/**
+ * Lo que ya está decidido y todavía no salió de la caja: cheques y pagos a
+ * fecha.
+ *
+ * Es la otra mitad de "la plata que hay". El saldo no descuenta un cheque
+ * hasta el día que se cobra, así que una billetera puede mostrar $4M con $8M
+ * en cheques en camino (Bancos, en Samurai, el 2026-12-04). Es la misma regla
+ * que `withBalances`: lo que se mueve HOY ya está descontado, así que no
+ * figura acá.
+ *
+ * Una sola definición para toda la app. El inicio tenía la suya, a 30 días, y
+ * Billeteras habría mostrado otro número para la misma pregunta.
+ *
+ * Las transferencias no comprometen nada: la plata sigue siendo propia, sólo
+ * cambia de billetera. Por moneda y sin convertir, como los saldos.
+ */
+export function comprometido(
+  accounts: Pick<Account, 'id' | 'currency_id'>[],
+  transactions: Pick<Transaction, 'account_id' | 'amount' | 'type' | 'date' | 'settles_at'>[],
+  dia: Dia = hoy()
+): Comprometido[] {
+  const monedaDe = new Map(accounts.map((a) => [a.id, a.currency_id]));
+  const porMoneda = new Map<string, Map<string, number>>();
+
+  for (const tx of transactions) {
+    if (tx.type === 'transfer' || !tx.account_id) continue;
+    const moneda = monedaDe.get(tx.account_id);
+    if (!moneda) continue;
+    const cuando = diaDe(tx.settles_at ?? tx.date);
+    if (cuando <= dia) continue;
+
+    const sale = -signoEnCaja(tx.type) * Number(tx.amount);
+    const meses = porMoneda.get(moneda) ?? new Map<string, number>();
+    const mes = cuando.slice(0, 7);
+    meses.set(mes, (meses.get(mes) ?? 0) + sale);
+    porMoneda.set(moneda, meses);
+  }
+
+  return [...porMoneda.entries()]
+    .sort(([a], [b]) => ordenDeMoneda(a, b))
+    .map(([moneda, meses]) => {
+      const porMes = [...meses.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([mes, monto]) => ({ mes, monto }))
+        .filter((m) => Math.abs(m.monto) >= 0.005);
+      return { moneda, total: porMes.reduce((s, m) => s + m.monto, 0), porMes };
+    })
+    .filter((c) => c.porMes.length > 0);
 }
 
 /** El saldo de UNA billetera al cierre de un día. */

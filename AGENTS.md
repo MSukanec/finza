@@ -297,6 +297,58 @@ afuera, y compara el saldo de cada billetera real calculado por la app y por la
 base. Las reglas del lado de la app están en `check:ui`
 (`check-arqueo-memoria.mjs`).
 
+## Plata disponible y resultado
+
+Revisado con el usuario el 2026-12-04, a partir de un socio de Samurai que vio
+"Resultado $8,9M" con $4,3M en las billeteras, y arriba un "patrimonio" de
+$7,6M. Son dos preguntas distintas y la app no decía cómo se relacionan.
+
+- **Dos números, dos nombres.** "Plata disponible" (Billeteras e Inicio) es el
+  saldo de las billeteras hoy. "Resultado" (Reportes) es ingresos menos egresos
+  del período. No usar "patrimonio" ni "balance": no restan deudas ni cheques.
+- **La plata se suma por moneda y sin convertir** (`totalesPorMoneda` en
+  `src/lib/cuentas.ts`). `EXCHANGE_RATES` de `mock-data` son cotizaciones de
+  PRUEBA: el "patrimonio unificado" sumaba "Efectivo" y además sus cajas, y
+  convertía dólares a $1.150. Reportes, con una sola moneda en el filtro, no
+  convierte; con varias (un espacio mixto, "Todas") todavía convierte con las
+  de prueba, y el puente se niega a mostrarse. Falta decidir de dónde sacar
+  cotizaciones reales.
+- **Lo comprometido tiene una sola definición**: `comprometido()` en
+  `src/lib/saldos.ts`, todo lo que falta salir (cheques, pagos a fecha) por
+  moneda y por mes. El inicio contaba sólo 30 días; ahora es la misma cuenta
+  que Billeteras.
+- **El puente** (`puenteDeCaja` en `src/lib/puente.ts`, tarjeta "De la
+  ganancia a la caja" en Reportes) va del resultado a la plata: inicio +
+  resultado + gastos que se pagan después − pagos de gastos anteriores ±
+  adelantos ± diferencias de arqueo + aportes − retiros ± transferencias con
+  billeteras fuera del filtro = cierre. Cierra EXACTO por construcción y su
+  cierre es el saldo de `withBalances`. Si aparece la línea `otros` ("Sin
+  explicar"), hay un movimiento que la cuenta no sabe ubicar: es un bug, no un
+  dato. La línea "Resultado" usa el mismo filtro que el indicador de arriba.
+- El filtro "Billetera" de Reportes incluye las subcuentas: elegir una que
+  agrupa ("Efectivo") daba un reporte vacío.
+
+**La app se refresca sola** (`refrescar` en el store, disparado por
+`StoreHydrator`): al volver a la pestaña, al recuperar la conexión y cada cinco
+minutos con la pestaña a la vista. Antes cargaba una vez al abrirse, y una
+pestaña abierta desde la mañana mostraba saldos viejos sin que nadie lo
+supiera; el pie de la barra lateral dice de cuándo son los datos.
+`hydrate({ silencioso: true })` nunca muestra la pantalla de error, nunca crea
+ni escribe nada, y **descarta lo que trajo** si alguna consulta falló, si hay
+una escritura en vuelo (`enVuelo`: toda escritura optimista y la subida de
+adjuntos) o si los datos en memoria cambiaron mientras viajaba
+(`cambiosEnMemoria`). Tampoco corre con una hoja abierta. Una escritura nueva
+que no pase por `optimistic()` tiene que envolverse en `enVuelo`.
+
+**Toda carga paginada desempata por `id`.** Ordenar sólo por fecha no fija el
+orden entre filas de la misma fecha (cientos: 09:00 las importadas, 12:00 las
+manuales), y una fila puede salir en dos páginas y otra en ninguna.
+
+`check:ui` prueba cada línea del puente y los totales (`check-puente.mjs`) y
+las reglas de arriba (`check-componentes.mjs`). `check:arqueos` arma el puente
+con los datos reales de Samurai en varios períodos y billeteras, y compara su
+inicio y su cierre con `wallet_expected_balance` de la base.
+
 ## Adaptadores
 
 `src/lib/import/pdf.ts` extrae texto con posiciones de un PDF, sin dependencias

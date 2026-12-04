@@ -3,6 +3,7 @@ import { supabase } from '@/lib/supabase/client';
 import type { Account, Category, Transaction, Budget, Currency, Debt, Workspace, WorkspaceRole, WorkspaceMember, Person, ActivityEntry, Purge, Reconciliation, Partner, PartnerPosition, RegisteredUser, TransactionAttachment } from '@/lib/types';
 import { CURRENCIES, EXCHANGE_RATES } from '@/lib/mock-data';
 import { toast } from '@/stores/toast-store';
+import { useUIStore } from '@/stores/ui-store';
 import { withBalances, saldoAlDia } from '@/lib/saldos';
 import { diaDe } from '@/lib/dias';
 import { esAjusteDeArqueo } from '@/lib/money';
@@ -116,7 +117,7 @@ function optimistic(
 
   // Devuelve si se guardó, para quien necesite encadenar algo DESPUÉS de que
   // la fila exista de verdad. Casi nadie lo usa: la pantalla ya se actualizó.
-  return write().then(
+  return enVuelo(write()).then(
     () => true,
     (e) => {
       console.error(errorMessage, e);
@@ -137,6 +138,32 @@ function optimistic(
  * antes que la fila.
  */
 const escriturasPendientes = new Map<string, Promise<boolean>>();
+
+/**
+ * Lo que un refresco en segundo plano necesita saber para no pisar nada.
+ *
+ * La app traía los datos una sola vez, al abrirse. Con seis personas cargando,
+ * una pestaña abierta desde la mañana mostraba saldos viejos, y un socio
+ * mandó una captura con Bancos en $1M cuando la base decía $4,4M
+ * (2026-12-04). Ahora se refresca sola (`refrescar`), y estas dos cuentas son
+ * las que evitan que el refresco borre algo que la persona acaba de hacer:
+ *
+ * - `escriturasEnVuelo`: escrituras que salieron y no volvieron. Lo que trae
+ *   un refresco que las cruza no las tiene todavía.
+ * - `cambiosEnMemoria`: cuántas veces cambiaron los datos en memoria. Si
+ *   cambian mientras el refresco está en camino, lo que trae ya es viejo.
+ */
+let escriturasEnVuelo = 0;
+let cambiosEnMemoria = 0;
+function enVuelo<T>(escritura: Promise<T>): Promise<T> {
+  escriturasEnVuelo++;
+  return escritura.finally(() => {
+    escriturasEnVuelo--;
+  });
+}
+
+/** Un refresco no vuelve a pedir lo que se trajo hace menos que esto. */
+const REFRESCO_MINIMO_MS = 30_000;
 
 /**
  * El rol con el que se decide qué se puede tocar.
@@ -256,7 +283,22 @@ interface FinanceState {
   previewRole: WorkspaceRole | null;
   setPreviewRole: (role: WorkspaceRole | null) => Promise<void>;
 
-  hydrate: () => Promise<void>;
+  /**
+   * Trae todo de la base. `silencioso` es el refresco en segundo plano: no
+   * tapa la pantalla ni la cambia por un error, y descarta lo que trajo si
+   * algo cambió en memoria mientras tanto o si alguna consulta falló.
+   */
+  hydrate: (opciones?: { silencioso?: boolean }) => Promise<void>;
+  /** Cuándo se trajeron los datos por última vez (ms). */
+  cargadoEn: number | null;
+  refrescando: boolean;
+  /**
+   * Vuelve a traer los datos sin que se note. No hace nada con una escritura
+   * en vuelo o una hoja abierta (un arqueo a medio resolver no puede cambiar
+   * de números bajo los ojos de quien lo mira). `forzar` saltea sólo la
+   * espera mínima entre refrescos.
+   */
+  refrescar: (opciones?: { forzar?: boolean }) => Promise<void>;
   login: (email: string, password: string) => Promise<void>;
   signUp: (email: string, password: string, fullName?: string) => Promise<{ needsConfirmation: boolean }>;
   logout: () => Promise<void>;
@@ -387,6 +429,8 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
   primaryCurrencyId: 'ars',
   isHydrated: false,
   errorDeCarga: null,
+  cargadoEn: null,
+  refrescando: false,
   user: null,
   appUserId: null,
   isAdmin: false,
@@ -401,24 +445,50 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
     await get().hydrate();
   },
 
-  hydrate: async () => {
-   set({ errorDeCarga: null });
+  refrescar: async (opciones) => {
+    const st = get();
+    if (!st.isHydrated || st.errorDeCarga || !st.user || st.refrescando) return;
+    if (!opciones?.forzar && st.cargadoEn && Date.now() - st.cargadoEn < REFRESCO_MINIMO_MS) return;
+    if (escriturasEnVuelo > 0 || useUIStore.getState().activeSheet) return;
+    set({ refrescando: true });
+    try {
+      await get().hydrate({ silencioso: true });
+    } finally {
+      set({ refrescando: false });
+    }
+  },
+
+  hydrate: async (opciones) => {
+   const silencioso = opciones?.silencioso === true;
+   // En un refresco, cualquier consulta que falle descarta todo: una lista que
+   // no llegó no puede aparecer en pantalla como una lista vacía, con todos
+   // los saldos en cero. La carga normal sigue como siempre.
+   const exigir = (res: { error?: unknown } | null | undefined) => {
+     if (silencioso && res?.error) throw res.error;
+   };
+   const marca = cambiosEnMemoria;
+   if (!silencioso) set({ errorDeCarga: null });
    try {
     const { data: { session } } = await supabase.auth.getSession();
     if (!session) {
+      // Un refresco en segundo plano no saca a nadie de la app: si la sesión
+      // venció, lo resuelve la próxima acción.
+      if (silencioso) return;
       set({ isHydrated: true, user: null, accounts: [], categories: [], categoryGroups: [], debts: [], transactions: [], workspaces: [], currentWorkspaceId: null });
       return;
     }
 
-    set({ user: session.user });
+    if (!silencioso) set({ user: session.user });
 
     // --- Workspaces (Espacios) ---
     // RLS ya devuelve solo los espacios donde soy miembro: propios y compartidos.
-    const { data: userData } = await supabase
+    const userRes = await supabase
       .from('users')
       .select('id, is_admin, last_workspace_id')
       .eq('auth_id', session.user.id)
       .single();
+    exigir(userRes);
+    const userData = userRes.data;
     const appUserId: string | null = userData?.id ?? null;
     set({ appUserId, isAdmin: userData?.is_admin === true });
 
@@ -431,6 +501,8 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
         ? supabase.from('workspace_members').select('workspace_id,role').eq('user_id', appUserId)
         : Promise.resolve({ data: [] as any[] }),
     ]);
+    exigir(wsRes);
+    exigir(memRes as { error?: unknown });
 
     const roleByWs = new Map<string, WorkspaceRole>(
       ((memRes as any).data || []).map((m: any) => [m.workspace_id, m.role as WorkspaceRole])
@@ -446,6 +518,9 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
 
     // Garantizar al menos un espacio (usuarios recién registrados sin invitaciones)
     if (workspaces.length === 0 && appUserId) {
+      // Un refresco nunca crea nada: si no vio espacios, algo raro pasó y se
+      // queda lo que había.
+      if (silencioso) return;
       const { data: created } = await supabase
         .from('workspaces').insert({ user_id: appUserId, name: 'Principal' }).select().single();
       // El trigger on_workspace_created ya lo deja como owner.
@@ -458,11 +533,15 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
       enCuenta: userData?.last_workspace_id ?? null,
       enNavegador: readWs(),
     });
-    writeWs(currentWorkspaceId);
+    // Un refresco es del espacio que ya está abierto. Si eso cambió, o si la
+    // persona eligió otro en otro dispositivo, no es asunto de un refresco:
+    // escribir acá haría que dos dispositivos se peleen el último espacio.
+    if (silencioso && currentWorkspaceId !== get().currentWorkspaceId) return;
+    if (!silencioso) writeWs(currentWorkspaceId);
     // Y se guarda en la cuenta. Todo cambio de espacio —elegir otro, crear uno,
     // salir o borrar— termina recargando por acá, así que alcanza con hacerlo
     // en un solo lugar. Sin esperar: la pantalla no depende de esto.
-    if (appUserId && currentWorkspaceId && currentWorkspaceId !== userData?.last_workspace_id) {
+    if (!silencioso && appUserId && currentWorkspaceId && currentWorkspaceId !== userData?.last_workspace_id) {
       void supabase
         .from('users')
         .update({ last_workspace_id: currentWorkspaceId })
@@ -478,13 +557,21 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
       let page = 0;
       const PAGE_SIZE = 1000;
       while (true) {
-        const { data } = await withWs(
+        // El desempate por id no es prolijidad. Paginar ordenando sólo por
+        // fecha no garantiza el orden entre filas con la misma fecha, y hay
+        // cientos así (09:00 las importadas, 12:00 las cargadas a mano). En
+        // Samurai, justo en el corte de la página 1 a la 2 hay 19 con la misma
+        // fecha: si la base las ordena distinto en cada consulta, se repiten
+        // unas y faltan otras, y los saldos dan cualquier cosa.
+        const { data, error } = await withWs(
           supabase.from('transactions')
             .select('*')
             .is('deleted_at', null)
-            .order('date', { ascending: false }) as any
+            .order('date', { ascending: false })
+            .order('id', { ascending: false }) as any
         ).range(page * PAGE_SIZE, (page + 1) * PAGE_SIZE - 1);
 
+        exigir({ error });
         if (!data || data.length === 0) break;
         allTxs = allTxs.concat(data);
         if (data.length < PAGE_SIZE) break;
@@ -526,6 +613,7 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
       groupsQuery,
       txPromise
     ]);
+    for (const res of [walletsRes, categoriesRes, debtsRes, groupsRes]) exigir(res as { error?: unknown });
 
     // Autores del espacio: sin esto el historial y los movimientos mostrarían
     // ids sueltos, porque la política de `users` deja ver sólo la fila propia.
@@ -534,8 +622,9 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
       // `activity_authors` y no `list_workspace_people`: incluye a quien haya
       // hecho algo aunque hoy ya no sea miembro. Si no, al sacar a alguien del
       // espacio todo su historial pasaría a decir "Sistema".
-      const { data: peopleData } = await supabase.rpc('activity_authors', { ws: currentWorkspaceId });
-      for (const p of peopleData || []) people[p.id] = p as Person;
+      const peopleRes = await supabase.rpc('activity_authors', { ws: currentWorkspaceId });
+      exigir(peopleRes);
+      for (const p of peopleRes.data || []) people[p.id] = p as Person;
     }
 
     const reconciliationsRes = currentWorkspaceId
@@ -561,13 +650,16 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
     if (currentWorkspaceId) {
       const PAGINA = 1000;
       for (let pagina = 0; ; pagina++) {
-        const { data } = await supabase
+        // Con desempate, por lo mismo que los movimientos.
+        const { data, error } = await supabase
           .from('transaction_attachments')
           .select('id, transaction_id, storage_path, file_name, mime_type, size_bytes, user_id, created_at')
           .eq('workspace_id', currentWorkspaceId)
           .is('deleted_at', null)
           .order('created_at', { ascending: true })
+          .order('id', { ascending: true })
           .range(pagina * PAGINA, (pagina + 1) * PAGINA - 1);
+        exigir({ error });
         if (!data?.length) break;
         // `bigint` llega como texto desde PostgREST.
         adjuntos.push(...data.map((a) => ({ ...a, size_bytes: Number(a.size_bytes) })));
@@ -591,6 +683,21 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
         .is('deleted_at', null)
         .order('created_at', { ascending: true }) as any
     );
+    for (const res of [reconciliationsRes, purgesRes, partnersRes, budgetsRes]) exigir(res as { error?: unknown });
+
+    // Lo que trajo un refresco que se cruzó con algo ya es viejo cuando llega:
+    // una escritura que salió en el medio, un cambio en memoria, otro espacio
+    // u otra vista previa. Se tira; el próximo refresco trae lo nuevo.
+    if (
+      silencioso &&
+      (cambiosEnMemoria !== marca ||
+        escriturasEnVuelo > 0 ||
+        get().currentWorkspaceId !== currentWorkspaceId ||
+        get().previewRole !== preview)
+    ) {
+      return;
+    }
+
     const accounts = (walletsRes.data || []).map((w: any) => ({
       id: w.id,
       name: w.name,
@@ -683,8 +790,16 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
         .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()),
       isHydrated: true,
       errorDeCarga: null,
+      cargadoEn: Date.now(),
     });
    } catch (e) {
+      // Un refresco que falla no cambia nada: se queda lo que había y la
+      // pantalla sigue. Mostrar "No pudimos cargar tus datos" por un corte de
+      // red en segundo plano sacaría a la persona de lo que estaba haciendo.
+      if (silencioso) {
+        console.warn('No se pudo refrescar; queda lo que había.', e);
+        return;
+      }
       console.error('Error hidratando datos:', e);
       // Nunca dejar el loader colgado: marcamos hidratado aunque falle, y se
       // guarda el motivo para poder ofrecer reintentar en vez de mandar a
@@ -1359,6 +1474,11 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
 
     set((st) => ({ attachments: [...st.attachments, ...locales.map((l) => l.adjunto)] }));
 
+    // Mientras sube, cuenta como escritura en vuelo: un refresco en el medio
+    // traería la lista sin estos archivos y los haría desaparecer.
+    await enVuelo(subir());
+
+    async function subir() {
     // Un movimiento recién creado todavía no está en la base. Si su escritura
     // falla, sus adjuntos no tienen de qué colgarse: se van con él, y el aviso
     // ya lo dio el movimiento.
@@ -1400,6 +1520,7 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
         }
       })
     );
+    }
   },
 
   removeAttachment: async (id) => {
@@ -2158,3 +2279,24 @@ export const useFinanceStore = create<FinanceState>()((set, get) => ({
 
   setPrimaryCurrency: (id) => set({ primaryCurrencyId: id }),
 }));
+
+/**
+ * Cuenta cada cambio de los datos en memoria (ver `cambiosEnMemoria`). Mira
+ * sólo los datos: `refrescando`, el usuario o un error de carga no cuentan,
+ * porque el propio refresco los toca.
+ */
+const DATOS: (keyof FinanceState)[] = [
+  'transactions',
+  'accounts',
+  'categories',
+  'categoryGroups',
+  'debts',
+  'budgets',
+  'partners',
+  'attachments',
+  'reconciliations',
+  'purges',
+];
+useFinanceStore.subscribe((estado, antes) => {
+  if (DATOS.some((k) => estado[k] !== antes[k])) cambiosEnMemoria++;
+});

@@ -39,6 +39,33 @@ export function saldoTotal(
   return raices(cuentas).reduce((s, a) => s + convertir(a.balance, a.currency_id), 0);
 }
 
+/** Pesos primero, después dólares, y el resto por código. El mismo orden en toda la app. */
+export function ordenDeMoneda(a: string, b: string): number {
+  const peso = (m: string) => (m === 'ars' ? 0 : m === 'usd' ? 1 : 2);
+  return peso(a) - peso(b) || a.localeCompare(b);
+}
+
+/**
+ * Cuánta plata hay en cada moneda: sin contar dos veces y SIN convertir.
+ *
+ * La app no tiene cotizaciones reales: las de `mock-data` son de prueba (el
+ * dólar fijo a $1.150). Billeteras las usaba para un "patrimonio total
+ * unificado" que, con dólares, era un número inventado. Y sumaba la lista
+ * entera: en Samurai decía $7.626.903 con $4.318.854 en las billeteras,
+ * porque contaba "Efectivo" y además sus dos cajas (2026-12-04).
+ *
+ * Por eso cada moneda va por separado, y siempre por las raíces.
+ */
+export function totalesPorMoneda(cuentas: Account[]): { moneda: string; total: number }[] {
+  const porMoneda = new Map<string, number>();
+  for (const a of raices(cuentas)) {
+    porMoneda.set(a.currency_id, (porMoneda.get(a.currency_id) ?? 0) + a.balance);
+  }
+  return [...porMoneda.entries()]
+    .sort(([a], [b]) => ordenDeMoneda(a, b))
+    .map(([moneda, total]) => ({ moneda, total }));
+}
+
 /** Lo que devuelve `uso_de_billetera` (DB/048). */
 export interface UsoDeBilletera {
   movimientos: number;

@@ -114,6 +114,89 @@ try {
     await comoBase();
   }
 
+  // ------------------------------------------------------------------ de la ganancia a la caja
+  // Con los datos REALES: el puente de Reportes (src/lib/puente.ts) cierra
+  // exacto, sin nada "sin explicar", en varios períodos y para cada billetera.
+  // Y su inicio y su cierre son los saldos que da la base para esos días: el
+  // número de abajo del puente es el mismo que el de Billeteras.
+  console.log('\n--- de la ganancia a la caja, con los datos reales ---\n');
+  {
+    const { puenteDeCaja } = await import('../src/lib/puente.ts');
+    const { hoy, sumarDias } = await import('../src/lib/dias.ts');
+    const billeteras = (await c.query(
+      `select id, name, initial_balance, parent_id, currency_code from public.wallets where workspace_id=$1 and deleted_at is null`, [WS])).rows;
+    const cuentas = billeteras.map((w) => ({
+      id: w.id, name: w.name, initial_balance: Number(w.initial_balance), parent_id: w.parent_id,
+      currency_id: w.currency_code.toLowerCase(), balance: 0,
+    }));
+    const movimientos = (await c.query(
+      `select wallet_id, destination_wallet_id, amount, type, date, settles_at, reconciliation_id
+         from public.transactions where workspace_id=$1 and deleted_at is null`, [WS])).rows.map((t) => ({
+      account_id: t.wallet_id,
+      destination_account_id: t.destination_wallet_id,
+      amount: Number(t.amount),
+      type: t.type,
+      date: t.date.toISOString(),
+      settles_at: t.settles_at ? t.settles_at.toISOString() : null,
+      reconciliation_id: t.reconciliation_id,
+    }));
+
+    const HOY = hoy();
+    const periodos = [
+      ['desde el principio', '2025-01-01', HOY],
+      ['este año', `${HOY.slice(0, 4)}-01-01`, HOY],
+      ['noviembre de 2026', '2026-11-01', '2026-11-30'],
+      ['un solo día', '2026-11-20', '2026-11-20'],
+    ];
+    const raices = billeteras.filter((w) => !w.parent_id).map((w) => w.id);
+    const alcances = ['all', ...billeteras.map((w) => w.id)];
+    const puente = (alcance, desde, hasta) => puenteDeCaja({ cuentas, movimientos, alcance, desde, hasta, hoy: HOY });
+
+    const mal = [];
+    for (const [nombre, desde, hasta] of periodos) {
+      for (const alcance of alcances) {
+        const p = puente(alcance, desde, hasta);
+        if (!p) { mal.push(`${nombre}/${alcance}: sin puente`); continue; }
+        const otros = p.filas.find((f) => f.clave === 'otros');
+        const suma = p.inicio + p.filas.reduce((s, f) => s + f.monto, 0);
+        if (otros || Math.abs(suma - p.cierre) >= 0.01) {
+          mal.push(`${nombre}/${alcance}: ${otros ? `sin explicar ${otros.monto}` : 'no cierra'}`);
+        }
+      }
+    }
+    ok(`el puente cierra sin nada sin explicar (${periodos.length} períodos × ${alcances.length} alcances)`,
+      mal.length === 0, mal.join(' | '));
+
+    await ser(DUENIO);
+    const saldoEnLaBase = async (dia) => {
+      let s = 0;
+      for (const id of raices) {
+        s += Number(await valor(
+          `select public.wallet_expected_balance($1, (($2::date) + time '12:00') at time zone 'America/Argentina/Buenos_Aires')`,
+          [id, dia]));
+      }
+      return s;
+    };
+    const distintos = [];
+    for (const [nombre, desde, hasta] of periodos) {
+      const p = puente('all', desde, hasta);
+      const inicio = await saldoEnLaBase(sumarDias(desde, -1));
+      const cierre = await saldoEnLaBase(p.corte);
+      if (Math.abs(inicio - p.inicio) >= 0.01 || Math.abs(cierre - p.cierre) >= 0.01) {
+        distintos.push(`${nombre}: app ${p.inicio} → ${p.cierre}, base ${inicio} → ${cierre}`);
+      }
+    }
+    ok('su inicio y su cierre son los saldos que da la base para esos días', distintos.length === 0, distintos.join(' | '));
+    await comoBase();
+
+    // Para leer, no para probar: el puente de este año, como lo ve la pantalla.
+    const p = puente('all', `${HOY.slice(0, 4)}-01-01`, HOY);
+    const plata = (n) => n.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    console.log(`      inicio ${plata(p.inicio)}`);
+    for (const f of p.filas) console.log(`      ${f.clave.padEnd(16)} ${plata(f.monto)}`);
+    console.log(`      cierre ${plata(p.cierre)} (al ${p.corte})`);
+  }
+
   const billetera = async (nombre, opciones = {}) =>
     (await uno(
       `insert into public.wallets (user_id, workspace_id, name, type, currency_code, initial_balance, parent_id)

@@ -39,6 +39,7 @@ import { ReconciliationForm } from '@/features/accounts/components/reconciliatio
 import { PartnerForm } from '@/features/partners/components/partner-form';
 import { AdminPanel } from '@/components/admin-panel';
 import { PresenceBar } from '@/components/presence-bar';
+import { DatosAlDia } from '@/components/datos-al-dia';
 import { PreviewBanner } from '@/components/preview-banner';
 import { UserProfile } from '@/components/user-profile';
 import { WorkspaceSwitcher } from '@/components/workspace-switcher';
@@ -262,7 +263,12 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
             </div>
           )}
 
-          <PresenceBar className={cn('px-3 py-2.5', !esAdmin && 'border-t border-border/60')} />
+          {/* Quién está y de cuándo son los datos: las dos cosas dicen si lo
+              que se ve en pantalla es lo último. */}
+          <div className={cn('flex items-center gap-2 px-3 py-2.5', !esAdmin && 'border-t border-border/60')}>
+            <PresenceBar className="min-w-0" />
+            <DatosAlDia className="ml-auto" />
+          </div>
 
           <div className="border-t border-border/60 p-3">
             <UserProfile />
@@ -287,6 +293,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
             </div>
             <div className="flex min-w-0 items-center gap-2">
               <PresenceBar className="min-w-0" />
+              <DatosAlDia compacto />
               <UserProfile className="w-auto" />
             </div>
           </header>

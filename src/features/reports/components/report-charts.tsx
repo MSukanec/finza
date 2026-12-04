@@ -75,9 +75,15 @@ export function EvolutionChart({
   showAvg,
   windowed,
   onWindowChange,
+  rangeLabel,
 }: {
   /** Todos los períodos del rango: la barra de abajo elige entre ellos. */
   buckets: Bucket[];
+  /**
+   * Qué días cubren los números, de `useReportData`. El eje puede llegar más
+   * lejos (hasta el último cheque que vence), así que no sirve para decirlo.
+   */
+  rangeLabel?: string;
   /** El lapso elegido, ya acotado por `useReportData`. */
   start: number;
   end: number;
@@ -118,9 +124,8 @@ export function EvolutionChart({
     <ChartCard
       title="Evolución"
       subtitle={
-        visible.length
-          ? `${fullDate(visible[0].date)} — ${fullDate(visible[visible.length - 1].date)}`
-          : undefined
+        rangeLabel ||
+        (visible.length ? `${fullDate(visible[0].date)} — ${fullDate(visible[visible.length - 1].date)}` : undefined)
       }
       icon={LineChartIcon}
       legend={<ChartLegend items={legend} />}

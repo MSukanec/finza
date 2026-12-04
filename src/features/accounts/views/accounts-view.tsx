@@ -6,19 +6,56 @@ import { formatMoney } from '@/lib/money';
 import { getIcon } from '@/lib/icons';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { EXCHANGE_RATES } from '@/lib/mock-data';
-import { Plus, TrendingUp, Wallet, Scale, Trash2 } from 'lucide-react';
+import { Plus, Wallet, Scale, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useUIStore } from '@/stores/ui-store';
 import { cn } from '@/lib/utils';
 import { PageLayout } from '@/components/layout/page-layout';
 import { Kpi } from '@/components/ui/panel';
 import { BorrarConReemplazo } from '@/components/borrar-con-reemplazo';
-import { describirUsoDeBilletera } from '@/lib/cuentas';
+import { describirUsoDeBilletera, ordenDeMoneda, totalesPorMoneda } from '@/lib/cuentas';
+import { comprometido } from '@/lib/saldos';
+import { mostrarMes } from '@/lib/dias';
 import { cuadra, diferenciaVigente, estadoDeLaBilletera, pendienteDe, sobranOFaltan } from '@/lib/arqueo';
-import type { Account } from '@/lib/types';
+import type { Account, Currency } from '@/lib/types';
 
-// Native UI Accordion Helper Component (Same pattern used in Categories)
+/**
+ * Lo que la plata de arriba ya tiene destino: cheques y pagos a fecha.
+ *
+ * Va pegado al total porque es lo que lo hace legible. "Hay $4,2M en Bancos"
+ * con $8,4M en cheques que el proveedor todavía no cobró no es "tenemos $4,2M": sin esto el
+ * número de arriba se leía como plata libre.
+ */
+function Comprometido({
+  total,
+  porMes,
+  moneda,
+}: {
+  total: number;
+  porMes: { mes: string; monto: number }[];
+  moneda: Currency;
+}) {
+  const aPagar = total > 0;
+  return (
+    <div className="mt-3 border-t border-border/60 pt-3 text-xs text-muted-foreground">
+      <p>
+        <span className="font-semibold text-foreground tabular-nums">{formatMoney(Math.abs(total), moneda)}</span>{' '}
+        {aPagar ? 'ya comprometidos en cheques y pagos a fecha' : 'por cobrar a fecha'}
+      </p>
+      {porMes.length > 1 && (
+        <p className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 tabular-nums">
+          {porMes.map((m) => (
+            <span key={m.mes}>
+              {mostrarMes(m.mes)} <span className="text-foreground">{formatMoney(m.monto, moneda)}</span>
+            </span>
+          ))}
+        </p>
+      )}
+      {porMes.length === 1 && <p className="mt-1">Vence en {mostrarMes(porMes[0].mes)}</p>}
+    </div>
+  );
+}
+
 export function AccountsView() {
   const reconciliations = useFinanceStore((s) => s.reconciliations);
   const accountUsage = useFinanceStore((s) => s.accountUsage);
@@ -45,18 +82,20 @@ export function AccountsView() {
     return out;
   }, [accounts, reconciliations, transactions]);
   const currencies = useFinanceStore((s) => s.currencies);
-  const primaryCurrencyId = useFinanceStore((s) => s.primaryCurrencyId);
   const openSheet = useUIStore((s) => s.openSheet);
 
-  const primaryCurrency = currencies.find((c) => c.id === primaryCurrencyId) || currencies[0];
-
-  const totalBalance = useMemo(() => {
-    return accounts.reduce((sum, acc) => {
-      const rate = EXCHANGE_RATES[acc.currency_id] || 1;
-      const primaryRate = EXCHANGE_RATES[primaryCurrencyId] || 1;
-      return sum + (acc.balance * rate) / primaryRate;
-    }, 0);
-  }, [accounts, primaryCurrencyId]);
+  /**
+   * Un total por moneda y nada más arriba. Antes había un "patrimonio total
+   * unificado" que sumaba la lista entera —"Efectivo" y además sus dos cajas—
+   * y convertía con cotizaciones de prueba: en Samurai decía $7.626.903 con
+   * $4.318.854 en las billeteras (2026-12-04). Y "patrimonio" no era: no
+   * descuenta los cheques que ya están firmados. Por eso abajo va lo
+   * comprometido, con la misma cuenta que el inicio.
+   */
+  const totales = useMemo(() => totalesPorMoneda(accounts), [accounts]);
+  const pendientes = useMemo(() => comprometido(accounts, transactions), [accounts, transactions]);
+  const monedaDe = (id: string) =>
+    currencies.find((c) => c.id === id) ?? { id, code: id.toUpperCase(), symbol: '$', name: id.toUpperCase(), decimals: 2 };
 
   const accountTypeLabels: Record<string, string> = {
     cash: 'Efectivo',
@@ -84,23 +123,18 @@ export function AccountsView() {
   };
 
   const groupedAccounts = useMemo(() => {
-     const groupsMap = new Map<string, { currency: any, total: number, accounts: any[] }>();
+     // Sin total: el de cada moneda está arriba, una sola vez (`totales`).
+     const groupsMap = new Map<string, { currency: any, accounts: any[] }>();
 
      accounts.forEach(acc => {
          if (!groupsMap.has(acc.currency_id)) {
              const curr = currencies.find(c => c.id === acc.currency_id);
              groupsMap.set(acc.currency_id, {
                  currency: curr || { id: acc.currency_id, code: acc.currency_id, symbol: '$', name: 'Moneda' },
-                 total: 0,
                  accounts: []
              });
          }
-         
-         const group = groupsMap.get(acc.currency_id)!;
-         // El saldo de una billetera que agrupa YA incluye a sus subcuentas:
-         // sumar las dos cosas contaría el efectivo dos veces.
-         if (!acc.parent_id) group.total += acc.balance;
-         group.accounts.push(acc);
+         groupsMap.get(acc.currency_id)!.accounts.push(acc);
      });
 
      // Cada subcuenta queda debajo de su madre, alfabético dentro de cada
@@ -118,18 +152,8 @@ export function AccountsView() {
          ]);
      }
 
-     const groupsArray = Array.from(groupsMap.values());
-     
-     // Order groups: "ars" (Pesos) first, then "usd", then others. Then fallback to alphabetical.
-     groupsArray.sort((a, b) => {
-         if (a.currency.id === 'ars' && b.currency.id !== 'ars') return -1;
-         if (a.currency.id !== 'ars' && b.currency.id === 'ars') return 1;
-         if (a.currency.id === 'usd' && b.currency.id !== 'usd') return -1;
-         if (a.currency.id !== 'usd' && b.currency.id === 'usd') return 1;
-         return a.currency.name.localeCompare(b.currency.name);
-     });
-
-     return groupsArray;
+     // El mismo orden que los totales de arriba: pesos, dólares, el resto.
+     return Array.from(groupsMap.values()).sort((a, b) => ordenDeMoneda(a.currency.id, b.currency.id));
   }, [accounts, currencies]);
 
   return (
@@ -145,16 +169,33 @@ export function AccountsView() {
       }
     >
 
-      <Kpi
-        icon={TrendingUp}
-        label="Patrimonio total unificado"
-        value={formatMoney(totalBalance, primaryCurrency)}
-        hint="Todas las billeteras convertidas a tu moneda base"
-      />
+      {totales.length > 0 && (
+        <div className={cn('grid grid-cols-1 gap-3', totales.length > 1 && 'sm:grid-cols-2 xl:grid-cols-3')}>
+          {totales.map(({ moneda, total }) => {
+            const curr = monedaDe(moneda);
+            const pend = pendientes.find((p) => p.moneda === moneda);
+            return (
+              <Kpi
+                key={moneda}
+                icon={Wallet}
+                label={totales.length > 1 ? `Plata disponible · ${curr.code}` : 'Plata disponible'}
+                value={formatMoney(total, curr)}
+                tone={total < 0 ? 'expense' : 'neutral'}
+                hint={
+                  totales.length > 1
+                    ? `Lo que hay hoy en las billeteras en ${curr.code}`
+                    : 'Lo que hay hoy en todas las billeteras'
+                }
+                detail={pend && <Comprometido total={pend.total} porMes={pend.porMes} moneda={curr} />}
+              />
+            );
+          })}
+        </div>
+      )}
 
       <div className="space-y-4 animate-in fade-in slide-in-from-bottom-2 duration-500">
          {groupedAccounts.map(group => (
-             <SimpleAccordion 
+             <SimpleAccordion
                 key={group.currency.id}
                 defaultOpen={true}
                 title={
@@ -162,11 +203,6 @@ export function AccountsView() {
                        <Wallet className="size-4 text-muted-foreground" />
                        <span className="font-semibold text-xs tracking-wide uppercase text-muted-foreground">Cuentas en {group.currency.name}</span>
                     </div>
-                }
-                summary={
-                   <div className={cn("font-semibold text-sm tabular-nums", group.total < 0 ? "text-expense" : "")}>
-                       {formatMoney(group.total, group.currency)}
-                   </div>
                 }
              >
                <div className="space-y-0.5 p-2">

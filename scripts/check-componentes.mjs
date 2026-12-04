@@ -484,6 +484,7 @@ const registrar = (nombre, ok, detalle = '') => casos.push({ nombre, ok, detalle
     'src/features/dashboard/components/top-categories.tsx',
     'src/features/reports/use-report-data.ts',
     'src/features/budgets/views/budgets-view.tsx',
+    'src/lib/puente.ts',
   ];
   const sinFiltro = sumanResultado.filter((f) => !leer(f).includes('afectaResultado('));
   registrar('Todo lo que suma resultado pasa por afectaResultado (los ajustes no son venta ni gasto)',
@@ -515,6 +516,60 @@ const registrar = (nombre, ok, detalle = '') => casos.push({ nombre, ok, detalle
   //    ignoraba el parámetro y mostraba todo.
   registrar('La lista de movimientos entiende ?wallet=',
     /searchParams\.get\('wallet'\)/.test(leer('src/features/transactions/views/transactions-view.tsx')));
+}
+
+// ------------------------------------------- Plata disponible y resultado
+//
+// 2026-12-04: Billeteras decía "patrimonio total unificado $7.626.903" con
+// $4.318.854 en las billeteras (sumaba "Efectivo" y además sus cajas, y
+// convertía con cotizaciones de prueba), y un socio vio saldos de horas antes
+// porque la app no se refrescaba nunca.
+{
+  const { default: fs } = await import('node:fs');
+  const leer = (ruta) => fs.readFileSync(ruta, 'utf8');
+
+  // 1. Los totales de plata salen de UNA cuenta, por moneda y sin convertir.
+  const totales = {
+    'src/features/accounts/views/accounts-view.tsx': leer('src/features/accounts/views/accounts-view.tsx'),
+    'src/features/dashboard/components/kpi-grid.tsx': leer('src/features/dashboard/components/kpi-grid.tsx'),
+  };
+  const malos = Object.entries(totales)
+    .filter(([, src]) => !/totalesPorMoneda\(/.test(src) || /\.balance\s*\*\s*rate|reduce\([^)]*\.balance/.test(src))
+    .map(([ruta]) => ruta);
+  registrar('La plata disponible se suma con totalesPorMoneda (sin contar dos veces, sin convertir)',
+    malos.length === 0, malos.join(', '));
+  registrar('Billeteras no usa las cotizaciones de prueba',
+    !/EXCHANGE_RATES/.test(totales['src/features/accounts/views/accounts-view.tsx']));
+
+  // 2. Lo comprometido tiene una sola definición: el inicio contaba 30 días y
+  //    Billeteras habría contado todo.
+  const comprometidoPropio = Object.entries(totales)
+    .filter(([, src]) => !/comprometido\(/.test(src) || /settles_at/.test(src))
+    .map(([ruta]) => ruta);
+  registrar('Lo comprometido sale de comprometido() en lib/saldos, no de una cuenta propia',
+    comprometidoPropio.length === 0, comprometidoPropio.join(', '));
+
+  // 3. Toda carga paginada desempata por id. Ordenar sólo por fecha (que se
+  //    repite en cientos de filas) deja que una fila salga en dos páginas y
+  //    otra en ninguna.
+  const store = leer('src/stores/finance-store.ts');
+  const consultas = store.split(/\.range\(/).slice(0, -1);
+  const sinDesempate = consultas.filter((antes) => !/\.order\('id'/.test(antes.slice(-600))).length;
+  registrar('Toda carga paginada del store desempata por id', consultas.length > 0 && sinDesempate === 0,
+    `${sinDesempate} de ${consultas.length} sin .order('id')`);
+
+  // 4. Un refresco en segundo plano no muestra la pantalla de error ni pisa
+  //    lo que se está haciendo.
+  const captura = store.slice(store.indexOf('hydrate: async (opciones)'));
+  const catchDeHydrate = captura.slice(captura.indexOf('} catch (e) {'), captura.indexOf('switchWorkspace:'));
+  registrar('Un refresco que falla no reemplaza la pantalla por un error',
+    /if \(silencioso\)[\s\S]*?return;[\s\S]*errorDeCarga/.test(catchDeHydrate));
+  registrar('Un refresco se descarta si algo cambió mientras viajaba',
+    /cambiosEnMemoria !== marca/.test(captura) && /escriturasEnVuelo > 0/.test(captura));
+  registrar('Las escrituras optimistas cuentan como escrituras en vuelo',
+    /return enVuelo\(write\(\)\)/.test(store));
+  registrar('Un refresco no corre con una hoja abierta',
+    /useUIStore\.getState\(\)\.activeSheet/.test(store));
 }
 
 let fallas = 0;

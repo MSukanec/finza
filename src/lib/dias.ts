@@ -58,6 +58,18 @@ export function diasEntre(desde: Dia, hasta: Dia): number {
   return Math.round((aUtc(hasta) - aUtc(desde)) / 86400000);
 }
 
+const MESES = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+
+/**
+ * 'Dic 26' a partir de '2026-12' (o de un día). Con el año siempre: "vence
+ * en enero" no dice de qué año cuando la lista cruza diciembre. Es la misma
+ * forma que el eje de los gráficos de Reportes.
+ */
+export function mostrarMes(mes: string): string {
+  const [y, m] = mes.split('-');
+  return `${MESES[Number(m) - 1]} ${y.slice(2)}`;
+}
+
 /** '20/11' o, si no es de este año, '20/11/2025'. */
 export function mostrarDia(dia: Dia, referencia: Dia = hoy()): string {
   const [y, m, d] = dia.split('-');

@@ -12,6 +12,7 @@ import { cn } from '@/lib/utils';
  * Sin título, el panel es solo una superficie.
  */
 export function Panel({
+  id,
   icon: Icon,
   title,
   description,
@@ -23,6 +24,8 @@ export function Panel({
   className,
   bodyClassName,
 }: {
+  /** Para poder llevar a alguien hasta esta tarjeta desde otra. */
+  id?: string;
   icon?: React.ElementType;
   title?: string;
   description?: string;
@@ -40,6 +43,7 @@ export function Panel({
 
   return (
     <section
+      id={id}
       className={cn(
         'flex min-w-0 flex-col overflow-hidden rounded-2xl bg-card text-card-foreground shadow-soft-xs',
         className
@@ -116,6 +120,7 @@ export function Kpi({
   delta,
   deltaInverted,
   action,
+  detail,
   className,
 }: {
   icon?: React.ElementType;
@@ -128,6 +133,8 @@ export function Kpi({
   deltaInverted?: boolean;
   /** Control propio del KPI, arriba a la derecha. */
   action?: React.ReactNode;
+  /** Lo que hace falta para leer bien el número, debajo de todo. */
+  detail?: React.ReactNode;
   className?: string;
 }) {
   const bad = delta != null && (deltaInverted ? delta > 0 : delta < 0);
@@ -181,6 +188,8 @@ export function Kpi({
         )}
         {hint && <span className="truncate text-xs text-muted-foreground">{hint}</span>}
       </div>
+
+      {detail}
     </div>
   );
 }
